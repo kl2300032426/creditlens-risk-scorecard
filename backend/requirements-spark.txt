@@ -1,0 +1,4 @@
+# Optional: Apache Spark pipeline (python -m ml.spark_pipeline). Needs Java 11+.
+-r requirements.txt
+pyspark>=3.5
+pyarrow>=15

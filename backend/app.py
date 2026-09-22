@@ -1,0 +1,506 @@
+"""
+CreditLens - REST API.
+
+Start it (from the backend folder):
+
+    python app.py                         # development
+    gunicorn "app:create_app()"           # production (never use debug mode)
+"""
+
+from __future__ import annotations
+
+import csv
+import hmac
+import io
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+
+from flask import Flask, Response, g, jsonify, request
+from flask_cors import CORS
+from werkzeug.exceptions import HTTPException
+
+from config import Config
+from database import IntegrityError, init_database, iso_utc, open_db
+from mailer import MailNotConfigured, send_assessment_email
+from schemas import (ValidationError, password_problem, validate_assessment,
+                     validate_customer_identity, validate_signup)
+from scoring import ModelNotAvailable, ModelService
+from paths import REPORTS_DIR
+from repository import save_assessment
+from security import (
+    clear_login_failures,
+    hash_password,
+    issue_token,
+    login_locked,
+    login_required,
+    record_login_failure,
+    verify_password,
+)
+
+log = logging.getLogger("creditguard")
+
+# Used so that "unknown user" and "wrong password" take the same time.
+_DUMMY_HASH = hash_password("not-a-real-password")
+
+PUBLIC_USER_FIELDS = ("id", "name", "email", "phone", "username", "role", "employee_id")
+
+
+def public_user(row: dict) -> dict:
+    return {k: row[k] for k in PUBLIC_USER_FIELDS}
+
+
+def ok(**payload):
+    return jsonify(success=True, **payload)
+
+
+def fail(message: str, status: int = 400, **extra):
+    return jsonify(success=False, error=message, **extra), status
+
+
+def create_app(overrides: dict | None = None) -> Flask:
+    app = Flask(__name__)
+    app.config.from_object(Config)
+    app.config.update(overrides or {})
+    if overrides and "SECRET_KEY" in overrides:
+        app.config["SECRET_KEY_WAS_GENERATED"] = False
+
+    logging.basicConfig(
+        level=logging.DEBUG if app.config["DEBUG"] else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    if app.config.get("SECRET_KEY_WAS_GENERATED"):
+        log.warning("SECRET_KEY is not set: using a temporary key. Logins reset on restart.")
+    if not app.config["EMPLOYEE_INVITE_CODE"]:
+        log.warning("EMPLOYEE_INVITE_CODE is not set: employee sign-up is OPEN to anyone (no code needed).")
+
+    origins = list(app.config["CORS_ORIGINS"])
+    if app.config["CORS_ALLOW_LOCALHOST"]:
+        origins.append(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$")
+    CORS(
+        app,
+        origins=origins,
+        allow_headers=["Content-Type", "Authorization"],
+        max_age=600,
+    )
+    init_database(app.config)
+    model: ModelService = ModelService(app.config["MODEL_PATH"])
+    app.extensions["model_service"] = model
+    log.info("Loaded model: %s (%s)", model.name, model.version)
+
+    def database():
+        return open_db(app.config)
+
+    def clean_row(row) -> dict:
+        """Plain dict with ISO timestamps, whichever database the row came from."""
+        out = dict(row)
+        for key in ("created_at", "email_sent_at"):
+            if key in out:
+                out[key] = iso_utc(out[key])
+        return out
+
+    # ------------------------------------------------------------------
+    # Cross-cutting behaviour
+    # ------------------------------------------------------------------
+    @app.after_request
+    def security_headers(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.errorhandler(ValidationError)
+    def handle_validation(err: ValidationError):
+        return fail(" ".join(err.problems), 400, errors=err.problems)
+
+    @app.errorhandler(HTTPException)
+    def handle_http(err: HTTPException):
+        return fail(err.description or err.name, err.code or 500)
+
+    @app.errorhandler(Exception)
+    def handle_unexpected(err: Exception):
+        log.exception("Unhandled error on %s %s", request.method, request.path)
+        return fail("Something went wrong on our side. Please try again.", 500)
+
+    def json_body() -> dict:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise ValidationError(["Send a JSON object in the request body."])
+        return data
+
+    # ------------------------------------------------------------------
+    # Health and model info
+    # ------------------------------------------------------------------
+    @app.get("/api/health")
+    def health():
+        quality = model.metadata.get("test_metrics", {})
+        return ok(status="ready", model=model.name, model_version=model.version,
+                  test_auc=round(quality.get("roc_auc", 0), 4), test_accuracy=round(quality.get("accuracy", 0), 4))
+
+    @app.get("/api/model")
+    @login_required()
+    def model_info():
+        return ok(model=model.info())
+
+    # ------------------------------------------------------------------
+    # Authentication
+    # ------------------------------------------------------------------
+    @app.post("/api/auth/signup")
+    def signup():
+        data = validate_signup(json_body())
+
+        if data["role"] == "employee":
+            # An empty EMPLOYEE_INVITE_CODE means employee sign-up is open to anyone (no
+            # code needed) — useful for a demo or a first run. Set it in backend/.env to
+            # require a code again.
+            expected = app.config["EMPLOYEE_INVITE_CODE"]
+            if expected and not hmac.compare_digest(data["invite_code"].encode(), expected.encode()):
+                return fail("The employee invite code is not correct.", 403)
+
+        try:
+            with database() as conn:
+                taken = conn.execute(
+                    """SELECT username, email, employee_id FROM users
+                       WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)
+                          OR (employee_id IS NOT NULL AND LOWER(employee_id) = LOWER(?))""",
+                    (data["username"], data["email"], data["employee_id"] or ""),
+                ).fetchone()
+                if taken:
+                    if taken["username"].lower() == data["username"].lower():
+                        return fail("That username is already taken.", 409)
+                    if taken["email"].lower() == data["email"].lower():
+                        return fail("An account with that e-mail already exists.", 409)
+                    return fail("That employee ID is already registered.", 409)
+                conn.execute(
+                    """INSERT INTO users (name, email, phone, username, password_hash, role, employee_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (data["name"], data["email"], data["phone"], data["username"],
+                     hash_password(data["password"]), data["role"], data["employee_id"]),
+                )
+        except IntegrityError:
+            return fail("That username, email or employee ID is already registered.", 409)
+
+        return ok(message="Account created successfully."), 201
+
+    @app.post("/api/auth/login")
+    def login():
+        data = json_body()
+        role = str(data.get("role", "customer")).lower()
+        password = str(data.get("password", ""))
+        if role not in ("customer", "employee"):
+            return fail("Role must be customer or employee.")
+
+        if role == "employee":
+            identity = str(data.get("employee_id") or data.get("username") or "").strip()
+            column = "employee_id"
+        else:
+            identity = str(data.get("username") or "").strip()
+            column = "username"
+        if not identity or not password:
+            return fail("Enter your login ID and password.")
+
+        wait = login_locked(identity)
+        if wait:
+            return fail(f"Too many failed attempts. Try again in {wait // 60 + 1} minute(s).", 429)
+
+        with database() as conn:
+            row = conn.execute(
+                f"SELECT * FROM users WHERE LOWER({column}) = LOWER(?) AND role = ?", (identity, role)
+            ).fetchone()
+            valid, needs_upgrade = verify_password(password, row["password_hash"] if row else _DUMMY_HASH)
+            if row and valid and needs_upgrade:
+                conn.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                             (hash_password(password), row["id"]))
+
+        if not (row and valid):
+            record_login_failure(identity)
+            label = "Employee ID" if role == "employee" else "username"
+            return fail(f"Invalid {label} or password.", 401)
+
+        clear_login_failures(identity)
+        user = dict(row)
+        return ok(message="Login successful.", token=issue_token(user["id"], user["role"]),
+                  user=public_user(user))
+
+    @app.post("/api/auth/password")
+    @login_required()
+    def change_password():
+        data = json_body()
+        current, new = str(data.get("current_password", "")), str(data.get("new_password", ""))
+        valid, _ = verify_password(current, g.user["password_hash"])
+        if not valid:
+            return fail("Your current password is not correct.", 403)
+        problem = password_problem(new, g.user["username"])
+        if problem:
+            return fail(problem)
+        if new == current:
+            return fail("Choose a password different from the current one.")
+        with database() as conn:
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new), g.user["id"]))
+        return ok(message="Password updated.")
+
+    @app.get("/api/auth/me")
+    @login_required()
+    def me():
+        return ok(user=public_user(g.user))
+
+    # ------------------------------------------------------------------
+    # Assessments
+    # ------------------------------------------------------------------
+    @app.post("/api/assessments")
+    @login_required("employee")
+    def create_assessment():
+        body = json_body()
+        name, email = validate_customer_identity(body)
+        clean = validate_assessment(body)
+        result = model.assess(clean)
+
+        with database() as conn:
+            assessment_id = save_assessment(
+                conn, name=name, email=email, assessed_by=g.user["id"], clean=clean, result=result,
+                model_name=model.name, model_version=model.version)
+
+        return ok(id=assessment_id, customer={"name": name, "email": email}, **result), 201
+
+    @app.post("/api/self-assessment")
+    @login_required("customer", "employee")
+    def self_assessment():
+        """Calculation only. Nothing is stored."""
+        clean = validate_assessment(json_body())
+        return ok(**model.assess(clean))
+
+    @app.get("/api/assessments")
+    @login_required("employee")
+    def list_assessments():
+        try:
+            limit = min(max(int(request.args.get("limit", 50)), 1), 200)
+            offset = max(int(request.args.get("offset", 0)), 0)
+        except ValueError:
+            return fail("limit and offset must be whole numbers.")
+        search = request.args.get("q", "").strip().lower()
+        action = request.args.get("recommendation", "").strip()
+        clauses, params = [], []
+        if search:
+            clauses.append("(LOWER(c.name) LIKE ? OR LOWER(c.email) LIKE ?)")
+            params += [f"%{search}%", f"%{search}%"]
+        if action:
+            clauses.append("a.recommendation = ?")
+            params.append(action)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+
+        with database() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) AS n FROM assessments a JOIN customers c ON c.id = a.customer_id {where}",
+                params,
+            ).fetchone()["n"]
+            rows = conn.execute(
+                f"""SELECT a.id, c.name AS customer_name, c.email AS customer_email,
+                           a.decision, a.risk_label, a.risk_band, a.recommendation, a.risk_score,
+                           a.good_credit_probability, a.poor_credit_probability,
+                           a.new_loan_amount, a.model_name, a.email_sent_at, a.created_at,
+                           u.name AS assessed_by
+                    FROM assessments a
+                    JOIN customers c ON c.id = a.customer_id
+                    LEFT JOIN users u ON u.id = a.assessed_by
+                    {where}
+                    ORDER BY a.created_at DESC, a.id DESC
+                    LIMIT ? OFFSET ?""",
+                [*params, limit, offset],
+            ).fetchall()
+        return ok(assessments=[clean_row(r) for r in rows], total=total, limit=limit, offset=offset)
+
+    @app.get("/api/assessments/<int:assessment_id>")
+    @login_required("employee")
+    def get_assessment(assessment_id: int):
+        with database() as conn:
+            row = conn.execute(
+                """SELECT a.*, c.name AS customer_name, c.email AS customer_email
+                   FROM assessments a JOIN customers c ON c.id = a.customer_id
+                   WHERE a.id = ?""", (assessment_id,)).fetchone()
+        if row is None:
+            return fail("Assessment not found.", 404)
+        record = clean_row(row)
+        record["result"] = json.loads(record.pop("result_json") or "null")
+        return ok(assessment=record)
+
+    @app.post("/api/assessments/<int:assessment_id>/email")
+    @login_required("employee")
+    def email_assessment(assessment_id: int):
+        with database() as conn:
+            row = conn.execute(
+                """SELECT a.result_json, c.name, c.email
+                   FROM assessments a JOIN customers c ON c.id = a.customer_id
+                   WHERE a.id = ?""", (assessment_id,)).fetchone()
+        if row is None or not row["result_json"]:
+            return fail("Assessment not found.", 404)
+
+        try:
+            send_assessment_email(app.config, row["name"], row["email"], json.loads(row["result_json"]))
+        except MailNotConfigured:
+            return fail("E-mail is not set up on the server. Ask your administrator.", 503)
+        except Exception:
+            log.exception("Could not send e-mail for assessment %s", assessment_id)
+            return fail("The e-mail could not be sent. Please try again later.", 502)
+
+        with database() as conn:
+            conn.execute("UPDATE assessments SET email_sent_at = CURRENT_TIMESTAMP WHERE id = ?",
+                         (assessment_id,))
+        return ok(message="Assessment sent to the customer.")
+
+    # ------------------------------------------------------------------
+    # Dashboard summary and model / fairness report (employees)
+    # ------------------------------------------------------------------
+    @app.get("/api/assessments/summary")
+    @login_required("employee")
+    def assessments_summary():
+        now = datetime.now(timezone.utc)
+        # first day of the month, five months back (six calendar months in total)
+        y, m = now.year, now.month - 5
+        if m < 1:
+            y, m = y - 1, m + 12
+        first_month = datetime(y, m, 1, tzinfo=timezone.utc)
+        since = min(first_month, now - timedelta(days=60)).strftime("%Y-%m-%d")
+
+        with database() as conn:
+            totals = conn.execute(
+                "SELECT COUNT(*) AS total, AVG(risk_score) AS avg_score, AVG(probability_of_default) AS avg_pd, "
+                "AVG(new_loan_amount) AS avg_loan FROM assessments").fetchone()
+            bands = conn.execute(
+                "SELECT risk_band AS name, COUNT(*) AS n FROM assessments GROUP BY risk_band").fetchall()
+            actions = conn.execute(
+                "SELECT recommendation AS name, COUNT(*) AS n FROM assessments GROUP BY recommendation").fetchall()
+            window = conn.execute(
+                "SELECT created_at, risk_band, recommendation, new_loan_amount FROM assessments "
+                "WHERE created_at >= ?", (since,)).fetchall()
+            recent = conn.execute(
+                """SELECT a.id, c.name AS customer_name, a.risk_score, a.risk_band, a.recommendation, a.created_at
+                   FROM assessments a JOIN customers c ON c.id = a.customer_id
+                   ORDER BY a.created_at DESC, a.id DESC LIMIT 6""").fetchall()
+
+        def when(row):
+            return datetime.fromisoformat(iso_utc(row["created_at"]).rstrip("Z")).replace(tzinfo=timezone.utc)
+
+        rows = [(when(r), r) for r in window]
+        day = lambda offset: (now - timedelta(days=offset)).strftime("%Y-%m-%d")
+        daily = {day(i): 0 for i in range(29, -1, -1)}
+        months = []
+        for i in range(5, -1, -1):
+            yy, mm = now.year, now.month - i
+            if mm < 1:
+                yy, mm = yy - 1, mm + 12
+            months.append((f"{yy}-{mm:02d}", datetime(yy, mm, 1).strftime("%b")))
+        monthly = {key: 0 for key, _ in months}
+        current, previous = [], []           # last 30 days vs the 30 days before
+        for moment, r in rows:
+            daily_key = moment.strftime("%Y-%m-%d")
+            if daily_key in daily:
+                daily[daily_key] += 1
+            if moment.strftime("%Y-%m") in monthly:
+                monthly[moment.strftime("%Y-%m")] += 1
+            age = (now - moment).days
+            (current if age < 30 else previous if age < 60 else []).append(r)
+
+        def stats(group):
+            return {
+                "total": len(group),
+                "approved": sum(1 for r in group if r["recommendation"] in ("approve", "approve_reduced")),
+                "high_risk": sum(1 for r in group if r["risk_band"] in ("High", "Very High")),
+                "avg_loan": (sum(float(r["new_loan_amount"] or 0) for r in group) / len(group)) if group else None,
+            }
+
+        def change(key):
+            cur, prev = stats(current)[key], stats(previous)[key]
+            return None if not prev or cur is None else round((cur - prev) / prev * 100, 1)
+
+        by_action = {r["name"]: r["n"] for r in actions if r["name"]}
+        by_band = {r["name"]: r["n"] for r in bands if r["name"]}
+        return ok(summary={
+            "total": totals["total"],
+            "approved": by_action.get("approve", 0) + by_action.get("approve_reduced", 0),
+            "high_risk": by_band.get("High", 0) + by_band.get("Very High", 0),
+            "average_loan": round(float(totals["avg_loan"])) if totals["avg_loan"] is not None else None,
+            "average_score": round(float(totals["avg_score"])) if totals["avg_score"] is not None else None,
+            "average_pd": round(float(totals["avg_pd"]), 1) if totals["avg_pd"] is not None else None,
+            "changes_vs_previous_30_days": {k: change(k) for k in ("total", "approved", "high_risk", "avg_loan")},
+            "by_band": by_band,
+            "by_recommendation": by_action,
+            "monthly": [{"month": k, "label": label, "count": monthly[k]} for k, label in months],
+            "daily": [{"day": d, "count": c} for d, c in daily.items()],
+            "recent": [clean_row(r) for r in recent],
+        })
+
+    @app.get("/api/assessments/export.csv")
+    @login_required("employee")
+    def export_assessments():
+        with database() as conn:
+            rows = conn.execute(
+                """SELECT a.id, a.created_at, c.name AS customer_name, c.email AS customer_email,
+                          u.name AS assessed_by, a.cibil_score, a.monthly_income, a.new_loan_amount,
+                          a.loan_duration_months, a.risk_score, a.good_credit_probability,
+                          a.probability_of_default, a.risk_band, a.recommendation, a.decision,
+                          a.model_name, a.model_version
+                   FROM assessments a JOIN customers c ON c.id = a.customer_id
+                   LEFT JOIN users u ON u.id = a.assessed_by
+                   ORDER BY a.created_at DESC, a.id DESC LIMIT 10000""").fetchall()
+
+        def safe(value):  # stop spreadsheet programs from running text that starts with = + - @
+            text = "" if value is None else str(value)
+            return "'" + text if text[:1] in ("=", "+", "-", "@") else text
+
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["reference", "created_at_utc", "customer", "email", "assessed_by", "cibil_score",
+                         "monthly_income", "loan_amount", "loan_months", "score_300_900",
+                         "good_credit_probability_pct", "probability_of_default_pct", "risk_band",
+                         "recommendation", "model_decision", "model", "model_version"])
+        for r in rows:
+            r = clean_row(r)
+            writer.writerow([f"CL-{10000 + r['id']}", r["created_at"], *(safe(r[k]) for k in (
+                "customer_name", "customer_email", "assessed_by", "cibil_score", "monthly_income",
+                "new_loan_amount", "loan_duration_months", "risk_score", "good_credit_probability",
+                "probability_of_default", "risk_band", "recommendation", "decision", "model_name",
+                "model_version"))])
+        return Response(out.getvalue(), mimetype="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=creditlens-assessments.csv"})
+
+    @app.get("/api/report")
+    @login_required("employee")
+    def model_report():
+        """Model comparison, thresholds and fairness audit, read from backend/reports/."""
+        def read(name):
+            path = REPORTS_DIR / name
+            return json.loads(path.read_text()) if path.exists() else None
+
+        metrics, fairness, spark = read("metrics.json"), read("fairness_report.json"), read("spark_report.json")
+        comparison = []
+        if metrics:
+            champion = metrics["metadata"]["model_name"]
+            for name, cv in metrics["cv_comparison"].items():
+                test = metrics["test_results"][name]
+                comparison.append({
+                    "name": name, "champion": name == champion,
+                    "cv_auc": cv["cv_roc_auc_mean"], "cv_auc_std": cv["cv_roc_auc_std"],
+                    "cv_ks": cv["cv_ks"], "cv_brier": cv["cv_brier"],
+                    "test_auc": test["roc_auc"], "test_accuracy": test["accuracy"],
+                })
+        return ok(
+            model=model.info(),
+            selection_reason=metrics["metadata"]["selection_reason"] if metrics else None,
+            comparison=comparison,
+            thresholds=metrics["threshold_analysis"] if metrics else [],
+            original_baseline=metrics["original_baseline"] if metrics else None,
+            test_metrics=metrics["metadata"]["test_metrics"] if metrics else None,
+            fairness=fairness,
+            spark=spark,
+        )
+
+    return app
+
+
+if __name__ == "__main__":
+    try:
+        application = create_app()
+    except ModelNotAvailable as exc:
+        raise SystemExit(f"\n{exc}\n")
+    application.run(host=Config.HOST, port=Config.PORT, debug=Config.DEBUG)

@@ -1,0 +1,116 @@
+{
+  "model": "Logistic Regression",
+  "threshold": 0.5,
+  "attributes": {
+    "sex": {
+      "groups": [
+        {
+          "group": "female",
+          "n": 676,
+          "approval_rate": 0.5222,
+          "tpr_good_approved": 0.8757,
+          "fpr_bad_approved": 0.1146,
+          "accuracy": 0.8802,
+          "auc": 0.9598,
+          "mean_score": 610.6982
+        },
+        {
+          "group": "male",
+          "n": 924,
+          "approval_rate": 0.4751,
+          "tpr_good_approved": 0.9064,
+          "fpr_bad_approved": 0.0864,
+          "accuracy": 0.9102,
+          "auc": 0.9738,
+          "mean_score": 589.7435
+        }
+      ],
+      "summary": {
+        "demographic_parity_gap": 0.04708112400420089,
+        "disparate_impact_ratio": 0.9098389806605105,
+        "tpr_gap": 0.030702086329120304,
+        "fpr_gap": 0.028229928442242674,
+        "equalized_odds_gap": 0.030702086329120304,
+        "passes_four_fifths": true,
+        "passes_parity_gap": true,
+        "passes_equalized_odds": true,
+        "parity_gap_95ci": [
+          0.005773174819117658,
+          0.09206998141886466
+        ],
+        "verdict": "PASS"
+      }
+    },
+    "age_group": {
+      "groups": [
+        {
+          "group": "18-30",
+          "n": 344,
+          "approval_rate": 0.4709,
+          "tpr_good_approved": 0.8678,
+          "fpr_bad_approved": 0.0647,
+          "accuracy": 0.9012,
+          "auc": 0.9636,
+          "mean_score": 597.9971
+        },
+        {
+          "group": "31-40",
+          "n": 376,
+          "approval_rate": 0.5266,
+          "tpr_good_approved": 0.9162,
+          "fpr_bad_approved": 0.1243,
+          "accuracy": 0.8963,
+          "auc": 0.9704,
+          "mean_score": 612.9229
+        },
+        {
+          "group": "41-50",
+          "n": 347,
+          "approval_rate": 0.4755,
+          "tpr_good_approved": 0.8605,
+          "fpr_bad_approved": 0.0971,
+          "accuracy": 0.8818,
+          "auc": 0.9614,
+          "mean_score": 582.8271
+        },
+        {
+          "group": "51+",
+          "n": 533,
+          "approval_rate": 0.5009,
+          "tpr_good_approved": 0.9125,
+          "fpr_bad_approved": 0.1,
+          "accuracy": 0.9062,
+          "auc": 0.9745,
+          "mean_score": 599.1445
+        }
+      ],
+      "summary": {
+        "demographic_parity_gap": 0.05566551212271148,
+        "disparate_impact_ratio": 0.8942917547568712,
+        "tpr_gap": 0.05576525021307688,
+        "fpr_gap": 0.05961844197138315,
+        "equalized_odds_gap": 0.05961844197138315,
+        "passes_four_fifths": true,
+        "passes_parity_gap": true,
+        "passes_equalized_odds": true,
+        "parity_gap_95ci": [
+          0.022869476010628498,
+          0.1311072638520998
+        ],
+        "verdict": "PASS"
+      }
+    }
+  },
+  "proxy_tests": [
+    {
+      "attribute": "sex",
+      "auc_predicting_attribute": 0.5050548206449097,
+      "verdict": "no meaningful proxy"
+    },
+    {
+      "attribute": "age (45+)",
+      "auc_predicting_attribute": 0.49939519356945083,
+      "verdict": "no meaningful proxy"
+    }
+  ]
+}

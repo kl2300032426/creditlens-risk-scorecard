@@ -1,0 +1,80 @@
+/* ==========================================================================
+   CreditLens – design tokens. Dark is the default theme, light is optional.
+   ========================================================================== */
+:root, :root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #060b18;
+  --sidebar: #0a1226;
+  --card: #0b1429;
+  --card-hi: #101b36;
+  --input-bg: #08101f;
+  --line: #17223d;
+  --line-2: #24335a;
+  --ink: #f4f7fc;
+  --ink-2: #cbd5e6;
+  --muted: #8b9ab8;
+  --faint: #5d6c8c;
+  --blue: #2563eb;
+  --blue-hi: #3b82f6;
+  --accent: #4d8dff;
+  --green: #22c55e;
+  --amber: #f59e0b;
+  --red: #ef4444;
+  --g-bg: #dcfce7;  --g-ink: #166534;
+  --a-bg: #fde68a;  --a-ink: #854d0e;
+  --r-bg: #fee2e2;  --r-ink: #991b1b;
+  --b-bg: #dbeafe;  --b-ink: #1e40af;
+  --n-bg: #1a2745;  --n-ink: #c3cfe6;
+  --banner-bg: #eaf1ff;
+  --banner-ink: #0b1a3a;
+  --banner-muted: #4a5b7d;
+  --hero-glow: rgba(37, 99, 235, 0.22);
+  --shadow: 0 0 0 1px rgba(255, 255, 255, 0.02), 0 12px 30px rgba(0, 0, 0, 0.35);
+  --grid: rgba(255, 255, 255, 0.16);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f3f6fb;
+  --sidebar: #ffffff;
+  --card: #ffffff;
+  --card-hi: #f6f8fc;
+  --input-bg: #ffffff;
+  --line: #e3e9f3;
+  --line-2: #cdd7e8;
+  --ink: #0d1730;
+  --ink-2: #33415f;
+  --muted: #64738f;
+  --faint: #93a1ba;
+  --accent: #2563eb;
+  --n-bg: #eef2f8;  --n-ink: #33415f;
+  --banner-bg: #eaf1ff;
+  --hero-glow: rgba(37, 99, 235, 0.14);
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 24px rgba(15, 23, 42, 0.06);
+  --grid: rgba(15, 23, 42, 0.14);
+}
+
+:root {
+  --radius: 16px;
+  --radius-sm: 10px;
+  --font: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  font-family: var(--font); font-size: 15px; line-height: 1.5;
+  color: var(--ink); background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  transition: background 0.2s, color 0.2s;
+}
+h1, h2, h3, h4 { line-height: 1.2; letter-spacing: -0.015em; color: var(--ink); }
+p { color: var(--muted); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 3px solid rgba(77, 141, 255, 0.55); outline-offset: 2px; border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; }
+svg { display: block; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

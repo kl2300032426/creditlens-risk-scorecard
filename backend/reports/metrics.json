@@ -1,0 +1,348 @@
+{
+  "metadata": {
+    "model_name": "Logistic Regression",
+    "model_version": "2026.09.21-f67b27",
+    "trained_at": "2026-09-21T18:26:49+00:00",
+    "selection_reason": "Highest cross-validated AUC (0.9635) among the models whose predictions can be explained exactly. The ensemble scores about the same but cannot be explained exactly, so it is a benchmark only.",
+    "threshold": 0.5,
+    "target_convention": "1 = good credit, 0 = poor credit",
+    "input_columns": [
+      "employment_years",
+      "monthly_income",
+      "cibil_score",
+      "past_loans",
+      "on_time_payments",
+      "late_payments",
+      "defaults",
+      "existing_loans",
+      "existing_emi",
+      "credit_utilization",
+      "dti_ratio",
+      "bank_balance",
+      "savings_balance",
+      "new_loan_amount",
+      "loan_duration_months",
+      "identity_verified",
+      "address_verified",
+      "employment_verified",
+      "background_verified",
+      "collateral_available",
+      "employment_type",
+      "loan_purpose"
+    ],
+    "model_numeric_features": [
+      "employment_years",
+      "monthly_income",
+      "cibil_score",
+      "past_loans",
+      "on_time_payments",
+      "late_payments",
+      "defaults",
+      "existing_loans",
+      "existing_emi",
+      "credit_utilization",
+      "dti_ratio",
+      "bank_balance",
+      "savings_balance",
+      "new_loan_amount",
+      "loan_duration_months",
+      "identity_verified",
+      "address_verified",
+      "employment_verified",
+      "background_verified",
+      "collateral_available",
+      "log_income",
+      "loan_to_income",
+      "new_emi_to_income",
+      "total_emi_to_income",
+      "late_ratio",
+      "savings_months",
+      "balance_months",
+      "employment_years_missing",
+      "savings_balance_missing"
+    ],
+    "excluded_protected_attributes": [
+      "sex",
+      "age"
+    ],
+    "best_params": {
+      "Logistic Regression": {
+        "C": 0.3
+      }
+    },
+    "sklearn_version": "1.8.0",
+    "train_rows": 6400,
+    "test_rows": 1600,
+    "data_fingerprint": "f67b27f68ae8",
+    "scorecard": {
+      "score_min": 300,
+      "score_max": 900,
+      "base_score": 600,
+      "points_to_double_odds": 50,
+      "risk_bands": [
+        {
+          "max_pd": 0.1,
+          "name": "Very Low"
+        },
+        {
+          "max_pd": 0.25,
+          "name": "Low"
+        },
+        {
+          "max_pd": 0.5,
+          "name": "Medium"
+        },
+        {
+          "max_pd": 0.75,
+          "name": "High"
+        },
+        {
+          "max_pd": 1.0,
+          "name": "Very High"
+        }
+      ]
+    },
+    "test_metrics": {
+      "roc_auc": 0.9679156249999998,
+      "gini": 0.9358312499999997,
+      "ks": 0.8,
+      "accuracy": 0.8975,
+      "precision_good": 0.9015151515151515,
+      "recall_good": 0.8925,
+      "f1": 0.8969849246231156,
+      "brier": 0.072022453340372,
+      "log_loss": 0.22962637486376405,
+      "ece": 0.01806824043163719,
+      "confusion_matrix": {
+        "tn": 722,
+        "fp": 78,
+        "fn": 86,
+        "tp": 714
+      },
+      "threshold": 0.5
+    }
+  },
+  "cv_comparison": {
+    "Logistic Regression": {
+      "cv_roc_auc_mean": 0.9634733886718749,
+      "cv_roc_auc_std": 0.0025068729155020364,
+      "cv_roc_auc_se": 0.0007927428217573263,
+      "cv_ks": 0.7925000000000001,
+      "cv_brier": 0.07682351120555538,
+      "cv_log_loss": 0.24379668825094583,
+      "cv_accuracy": 0.891875
+    },
+    "Random Forest": {
+      "cv_roc_auc_mean": 0.9448107910156252,
+      "cv_roc_auc_std": 0.0038955064745239765,
+      "cv_roc_auc_se": 0.0012318673099428452,
+      "cv_ks": 0.7412500000000001,
+      "cv_brier": 0.09548148351606243,
+      "cv_log_loss": 0.3067211213619688,
+      "cv_accuracy": 0.8657031249999999
+    },
+    "XGBoost": {
+      "cv_roc_auc_mean": 0.9622622070312501,
+      "cv_roc_auc_std": 0.0026064321708895778,
+      "cv_roc_auc_se": 0.0008242262226748283,
+      "cv_ks": 0.7871875,
+      "cv_brier": 0.07780949100852012,
+      "cv_log_loss": 0.2485536324961814,
+      "cv_accuracy": 0.890625
+    },
+    "LightGBM": {
+      "cv_roc_auc_mean": 0.9610253906249999,
+      "cv_roc_auc_std": 0.0029206480372883275,
+      "cv_roc_auc_se": 0.0009235900041531501,
+      "cv_ks": 0.7831250000000001,
+      "cv_brier": 0.07938366372572038,
+      "cv_log_loss": 0.2530986670547261,
+      "cv_accuracy": 0.8861718749999999
+    },
+    "Ensemble (LR + LightGBM)": {
+      "cv_roc_auc_mean": 0.9642409667968751,
+      "cv_roc_auc_std": 0.0025018596223063167,
+      "cv_roc_auc_se": 0.0007911574792496564,
+      "cv_ks": 0.79171875,
+      "cv_brier": 0.07597988317820395,
+      "cv_log_loss": 0.24273624872908836,
+      "cv_accuracy": 0.8917968749999998
+    }
+  },
+  "test_results": {
+    "Logistic Regression": {
+      "roc_auc": 0.9679156249999998,
+      "gini": 0.9358312499999997,
+      "ks": 0.8,
+      "accuracy": 0.8975,
+      "precision_good": 0.9015151515151515,
+      "recall_good": 0.8925,
+      "f1": 0.8969849246231156,
+      "brier": 0.072022453340372,
+      "log_loss": 0.22962637486376405,
+      "ece": 0.01806824043163719,
+      "confusion_matrix": {
+        "tn": 722,
+        "fp": 78,
+        "fn": 86,
+        "tp": 714
+      },
+      "threshold": 0.5
+    },
+    "Random Forest": {
+      "roc_auc": 0.954075,
+      "gini": 0.90815,
+      "ks": 0.7625,
+      "accuracy": 0.8775,
+      "precision_good": 0.8793969849246231,
+      "recall_good": 0.875,
+      "f1": 0.8771929824561403,
+      "brier": 0.08794701388608762,
+      "log_loss": 0.286325467070708,
+      "ece": 0.052011148653386186,
+      "confusion_matrix": {
+        "tn": 704,
+        "fp": 96,
+        "fn": 100,
+        "tp": 700
+      },
+      "threshold": 0.5
+    },
+    "XGBoost": {
+      "roc_auc": 0.9682921875,
+      "gini": 0.936584375,
+      "ks": 0.80375,
+      "accuracy": 0.898125,
+      "precision_good": 0.9006289308176101,
+      "recall_good": 0.895,
+      "f1": 0.8978056426332288,
+      "brier": 0.07156205922365189,
+      "log_loss": 0.22938457665241507,
+      "ece": 0.022034269926371062,
+      "confusion_matrix": {
+        "tn": 721,
+        "fp": 79,
+        "fn": 84,
+        "tp": 716
+      },
+      "threshold": 0.5
+    },
+    "LightGBM": {
+      "roc_auc": 0.9664671875,
+      "gini": 0.9329343750000001,
+      "ks": 0.7962499999999999,
+      "accuracy": 0.895625,
+      "precision_good": 0.8971141781681304,
+      "recall_good": 0.89375,
+      "f1": 0.8954289292423294,
+      "brier": 0.07369020586613276,
+      "log_loss": 0.23668738177177523,
+      "ece": 0.020771090177815865,
+      "confusion_matrix": {
+        "tn": 718,
+        "fp": 82,
+        "fn": 85,
+        "tp": 715
+      },
+      "threshold": 0.5
+    },
+    "Ensemble (LR + LightGBM)": {
+      "roc_auc": 0.9690625,
+      "gini": 0.9381250000000001,
+      "ks": 0.8025,
+      "accuracy": 0.89625,
+      "precision_good": 0.8982412060301508,
+      "recall_good": 0.89375,
+      "f1": 0.8959899749373433,
+      "brier": 0.07077879667199284,
+      "log_loss": 0.22773172646672094,
+      "ece": 0.024348654730814222,
+      "confusion_matrix": {
+        "tn": 719,
+        "fp": 81,
+        "fn": 85,
+        "tp": 715
+      },
+      "threshold": 0.5
+    }
+  },
+  "threshold_analysis": [
+    {
+      "threshold": 0.3,
+      "approval_rate": 0.563125,
+      "bad_rate_among_approved": 0.16204217536071033,
+      "good_customers_approved": 0.94375
+    },
+    {
+      "threshold": 0.4,
+      "approval_rate": 0.530625,
+      "bad_rate_among_approved": 0.1330977620730271,
+      "good_customers_approved": 0.92
+    },
+    {
+      "threshold": 0.5,
+      "approval_rate": 0.495,
+      "bad_rate_among_approved": 0.09848484848484848,
+      "good_customers_approved": 0.8925
+    },
+    {
+      "threshold": 0.6,
+      "approval_rate": 0.4625,
+      "bad_rate_among_approved": 0.07027027027027027,
+      "good_customers_approved": 0.86
+    },
+    {
+      "threshold": 0.7,
+      "approval_rate": 0.4225,
+      "bad_rate_among_approved": 0.04585798816568047,
+      "good_customers_approved": 0.80625
+    }
+  ],
+  "original_baseline": {
+    "roc_auc": 0.9649156250000002,
+    "gini": 0.9298312500000003,
+    "ks": 0.785,
+    "accuracy": 0.889375,
+    "precision_good": 0.890840652446675,
+    "recall_good": 0.8875,
+    "f1": 0.889167188478397,
+    "brier": 0.07620399445295334,
+    "log_loss": 0.2456640009175767,
+    "ece": 0.024027551854960617,
+    "confusion_matrix": {
+      "tn": 713,
+      "fp": 87,
+      "fn": 90,
+      "tp": 710
+    },
+    "threshold": 0.5
+  },
+  "tuned_parameters": {
+    "Logistic Regression": {
+      "C": 0.3
+    },
+    "Random Forest": {
+      "min_samples_leaf": 10,
+      "max_features": 0.5,
+      "max_depth": 12
+    },
+    "XGBoost": {
+      "subsample": 1.0,
+      "reg_lambda": 5,
+      "n_estimators": 600,
+      "min_child_weight": 1,
+      "max_depth": 2,
+      "learning_rate": 0.08,
+      "colsample_bytree": 0.8
+    },
+    "LightGBM": {
+      "subsample": 1.0,
+      "reg_lambda": 5,
+      "num_leaves": 16,
+      "n_estimators": 200,
+      "min_child_samples": 20,
+      "learning_rate": 0.08,
+      "colsample_bytree": 0.8
+    }
+  }
+}

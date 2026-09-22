@@ -1,0 +1,182 @@
+{
+  "spark_version": "4.2.0",
+  "runtime_seconds": 40.4,
+  "data_quality": {
+    "rows": 8000,
+    "columns": 26,
+    "null_counts": {
+      "employment_years": 40,
+      "savings_balance": 80
+    },
+    "checks": {
+      "duplicate_customer_ids": 0,
+      "cibil_out_of_300_900": 0,
+      "utilization_out_of_0_1": 0,
+      "employment_years_greater_than_age": 4,
+      "negative_income_or_balance": 0
+    }
+  },
+  "feature_parity": {
+    "max_abs_difference": {
+      "log_income": 1.7763568394002505e-15,
+      "loan_to_income": 0.0,
+      "new_emi_to_income": 0.0,
+      "total_emi_to_income": 0.0,
+      "late_ratio": 0.0,
+      "savings_months": 0.0,
+      "balance_months": 0.0,
+      "employment_years_missing": 0.0,
+      "savings_balance_missing": 0.0
+    },
+    "identical": true
+  },
+  "group_statistics": {
+    "sex": [
+      {
+        "sex": "female",
+        "customers": 3407,
+        "good_credit_rate": 0.4987,
+        "avg_cibil": 696.9,
+        "avg_income": 68028.0
+      },
+      {
+        "sex": "male",
+        "customers": 4593,
+        "good_credit_rate": 0.501,
+        "avg_cibil": 696.5,
+        "avg_income": 67145.0
+      }
+    ],
+    "age_band": [
+      {
+        "age_band": "18-30",
+        "customers": 1763,
+        "good_credit_rate": 0.5065,
+        "avg_cibil": 697.0,
+        "avg_income": 67204.0
+      },
+      {
+        "age_band": "31-40",
+        "customers": 1824,
+        "good_credit_rate": 0.4989,
+        "avg_cibil": 697.3,
+        "avg_income": 67559.0
+      },
+      {
+        "age_band": "41-50",
+        "customers": 1779,
+        "good_credit_rate": 0.4851,
+        "avg_cibil": 695.6,
+        "avg_income": 67292.0
+      },
+      {
+        "age_band": "51+",
+        "customers": 2634,
+        "good_credit_rate": 0.5065,
+        "avg_cibil": 696.8,
+        "avg_income": 67862.0
+      }
+    ],
+    "employment_type": [
+      {
+        "employment_type": "business",
+        "customers": 1159,
+        "good_credit_rate": 0.5151,
+        "avg_cibil": 698.8,
+        "avg_income": 66620.0
+      },
+      {
+        "employment_type": "contract",
+        "customers": 916,
+        "good_credit_rate": 0.4913,
+        "avg_cibil": 695.6,
+        "avg_income": 67704.0
+      },
+      {
+        "employment_type": "salaried",
+        "customers": 4447,
+        "good_credit_rate": 0.4963,
+        "avg_cibil": 696.4,
+        "avg_income": 67685.0
+      },
+      {
+        "employment_type": "self_employed",
+        "customers": 1478,
+        "good_credit_rate": 0.5047,
+        "avg_cibil": 696.6,
+        "avg_income": 67622.0
+      }
+    ],
+    "loan_purpose": [
+      {
+        "loan_purpose": "business",
+        "customers": 1118,
+        "good_credit_rate": 0.483,
+        "avg_cibil": 696.7,
+        "avg_income": 66625.0
+      },
+      {
+        "loan_purpose": "consumer",
+        "customers": 797,
+        "good_credit_rate": 0.5132,
+        "avg_cibil": 695.9,
+        "avg_income": 68201.0
+      },
+      {
+        "loan_purpose": "education",
+        "customers": 828,
+        "good_credit_rate": 0.4795,
+        "avg_cibil": 693.2,
+        "avg_income": 67578.0
+      },
+      {
+        "loan_purpose": "home",
+        "customers": 938,
+        "good_credit_rate": 0.4893,
+        "avg_cibil": 695.7,
+        "avg_income": 66934.0
+      },
+      {
+        "loan_purpose": "home_improvement",
+        "customers": 619,
+        "good_credit_rate": 0.5121,
+        "avg_cibil": 700.2,
+        "avg_income": 67409.0
+      },
+      {
+        "loan_purpose": "medical",
+        "customers": 484,
+        "good_credit_rate": 0.5124,
+        "avg_cibil": 698.8,
+        "avg_income": 68470.0
+      },
+      {
+        "loan_purpose": "personal",
+        "customers": 1974,
+        "good_credit_rate": 0.5142,
+        "avg_cibil": 697.4,
+        "avg_income": 67072.0
+      },
+      {
+        "loan_purpose": "vehicle",
+        "customers": 1242,
+        "good_credit_rate": 0.4952,
+        "avg_cibil": 696.7,
+        "avg_income": 68697.0
+      }
+    ]
+  },
+  "spark_model": {
+    "algorithm": "Spark MLlib LogisticRegression",
+    "train_rows": 6400,
+    "test_rows": 1600,
+    "test_auc": 0.9678,
+    "test_accuracy": 0.8981
+  },
+  "sklearn_champion": {
+    "algorithm": "scikit-learn Logistic Regression",
+    "test_auc": 0.9679,
+    "test_accuracy": 0.8975
+  },
+  "parquet": "/home/claude/credit-risk-scorecard-main-master/backend/data/processed/features.parquet"
+}
