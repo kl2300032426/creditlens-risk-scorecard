@@ -11,6 +11,7 @@ import pandas as pd
 import sklearn
 
 from explanations import build_advice, build_explanations
+from ml.adverse_action import build_adverse_action_codes
 from ml.explain import Explainer
 from ml.features import MODEL_INPUT_COLUMNS
 from ml.scorecard import DEFAULT_THRESHOLD, recommend, risk_band, scorecard_info, to_score
@@ -113,15 +114,17 @@ class ModelService:
 
         explained = self.explainer.explain(frame)
         contributions = explained["contributions"]
+        recommendation = recommend(
+            p_good, clean["monthly_income"], clean["existing_emi"],
+            clean["new_loan_amount"], clean["loan_duration_months"],
+        )
 
         return {
             "decision": "GOOD CREDIT" if approved else "POOR CREDIT",
             "risk_label": "LOWER RISK" if approved else "HIGHER RISK",
             "risk_band": risk_band(p_default),
-            "recommendation": recommend(
-                p_good, clean["monthly_income"], clean["existing_emi"],
-                clean["new_loan_amount"], clean["loan_duration_months"],
-            ),
+            "recommendation": recommendation,
+            "adverse_action_codes": build_adverse_action_codes(contributions, recommendation["action"]),
             "credit_score": score,
             "score_min": 300,
             "score_max": 900,

@@ -26,7 +26,9 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from config import Config
 from database import IntegrityError, init_database, iso_utc, open_db
 from mailer import MailNotConfigured, send_assessment_email
+from ml.drift import evaluate_score_drift, load_baseline_scores
 from observability import configure_logging
+from outbox import enqueue_assessment_email
 from schemas import (ValidationError, password_problem, validate_assessment,
                      validate_customer_identity, validate_signup)
 from scoring import ModelNotAvailable, ModelService
@@ -396,6 +398,7 @@ def create_app(overrides: dict | None = None) -> Flask:
             return fail("limit and offset must be whole numbers.")
         search = request.args.get("q", "").strip().lower()
         action = request.args.get("recommendation", "").strip()
+        cursor = request.args.get("cursor", "").strip()
         clauses, params = [], []
         if search:
             clauses.append("(LOWER(c.name) LIKE ? OR LOWER(c.email) LIKE ?)")
@@ -403,12 +406,30 @@ def create_app(overrides: dict | None = None) -> Flask:
         if action:
             clauses.append("a.recommendation = ?")
             params.append(action)
+        count_where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        count_params = list(params)
+
+        use_cursor = False
+        if cursor:
+            if "|" not in cursor:
+                return fail("Invalid cursor format. Expected '<created_at>|<id>'.", 400)
+            c_ts, c_id_raw = cursor.rsplit("|", 1)
+            try:
+                c_id = int(c_id_raw)
+            except ValueError:
+                return fail("Invalid cursor id.", 400)
+            clauses.append("(a.created_at < ? OR (a.created_at = ? AND a.id < ?))")
+            params += [c_ts, c_ts, c_id]
+            use_cursor = True
+
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        fetch_limit = limit + 1
+        sql_offset = 0 if use_cursor else offset
 
         with database() as conn:
             total = conn.execute(
-                f"SELECT COUNT(*) AS n FROM assessments a JOIN customers c ON c.id = a.customer_id {where}",
-                params,
+                f"SELECT COUNT(*) AS n FROM assessments a JOIN customers c ON c.id = a.customer_id {count_where}",
+                count_params,
             ).fetchone()["n"]
             rows = conn.execute(
                 f"""SELECT a.id, c.name AS customer_name, c.email AS customer_email,
@@ -422,9 +443,16 @@ def create_app(overrides: dict | None = None) -> Flask:
                     {where}
                     ORDER BY a.created_at DESC, a.id DESC
                     LIMIT ? OFFSET ?""",
-                [*params, limit, offset],
+                [*params, fetch_limit, sql_offset],
             ).fetchall()
-        return ok(assessments=[clean_row(r) for r in rows], total=total, limit=limit, offset=offset)
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        next_cursor = None
+        if has_more and page_rows:
+            last = page_rows[-1]
+            next_cursor = f"{last['created_at']}|{last['id']}"
+        return ok(assessments=[clean_row(r) for r in page_rows], total=total, limit=limit,
+                  offset=sql_offset, next_cursor=next_cursor)
 
     @app.get("/api/assessments/<int:assessment_id>")
     @login_required("employee")
@@ -434,13 +462,81 @@ def create_app(overrides: dict | None = None) -> Flask:
                 """SELECT a.*, c.name AS customer_name, c.email AS customer_email
                    FROM assessments a JOIN customers c ON c.id = a.customer_id
                    WHERE a.id = ?""", (assessment_id,)).fetchone()
+            review = None
             if row is not None:
+                review = conn.execute(
+                    """SELECT r.id, r.assessment_id, r.reviewer_id, u.name AS reviewer_name,
+                              r.decision, r.approved_amount, r.reason, r.created_at
+                       FROM manual_reviews r JOIN users u ON u.id = r.reviewer_id
+                       WHERE r.assessment_id = ?""",
+                    (assessment_id,),
+                ).fetchone()
                 audit(conn, "ASSESSMENT_VIEWED", user_id=g.user["id"], resource_type="assessment", resource_id=assessment_id)
         if row is None:
             return fail("Assessment not found.", 404)
         record = clean_row(row)
         record["result"] = json.loads(record.pop("result_json") or "null")
+        record["manual_review"] = clean_row(review) if review else None
         return ok(assessment=record)
+
+    @app.post("/api/assessments/<int:assessment_id>/review")
+    @login_required("employee")
+    def submit_manual_review(assessment_id: int):
+        body = json_body()
+        decision = str(body.get("decision", "")).strip().lower()
+        reason = str(body.get("reason", "")).strip()
+        approved_amount = body.get("approved_amount")
+        if decision not in ("approve", "approve_reduced", "decline"):
+            return fail("Decision must be approve, approve_reduced or decline.", 400)
+        if not (10 <= len(reason) <= 1000):
+            return fail("Provide a justification reason between 10 and 1,000 characters.", 400)
+        if decision == "approve_reduced":
+            try:
+                approved_amount = float(approved_amount)
+            except (TypeError, ValueError):
+                return fail("approved_amount is required for approve_reduced.", 400)
+            if approved_amount < 1_000:
+                return fail("approved_amount must be at least 1,000.", 400)
+        else:
+            approved_amount = None
+
+        try:
+            with database() as conn:
+                target = conn.execute(
+                    "SELECT id, assessed_by FROM assessments WHERE id = ?", (assessment_id,)
+                ).fetchone()
+                if not target:
+                    return fail("Assessment not found.", 404)
+                if target["assessed_by"] == g.user["id"]:
+                    return fail("Maker-checker policy: the officer who assessed this application cannot review it.", 403)
+                review_row = conn.execute(
+                    """INSERT INTO manual_reviews (assessment_id, reviewer_id, decision, approved_amount, reason)
+                       VALUES (?, ?, ?, ?, ?)
+                       RETURNING id, assessment_id, reviewer_id, decision, approved_amount, reason, created_at""",
+                    (assessment_id, g.user["id"], decision, approved_amount, reason),
+                ).fetchone()
+                audit(conn, "MANUAL_REVIEW_SUBMITTED", user_id=g.user["id"], resource_type="assessment",
+                      resource_id=assessment_id, metadata={"decision": decision, "approved_amount": approved_amount})
+        except IntegrityError:
+            return fail("A manual review decision has already been recorded for this assessment.", 409)
+        return ok(review=clean_row(review_row)), 201
+
+    @app.post("/api/assessments/<int:assessment_id>/email/queue")
+    @login_required("employee")
+    def queue_assessment_email(assessment_id: int):
+        with database() as conn:
+            row = conn.execute(
+                """SELECT a.id, c.email FROM assessments a
+                   JOIN customers c ON c.id = a.customer_id
+                   WHERE a.id = ?""",
+                (assessment_id,),
+            ).fetchone()
+            if row is None:
+                return fail("Assessment not found.", 404)
+            outbox_id = enqueue_assessment_email(conn, assessment_id, row["email"])
+            audit(conn, "ASSESSMENT_EMAIL_QUEUED", user_id=g.user["id"], resource_type="assessment",
+                  resource_id=assessment_id, metadata={"outbox_id": outbox_id})
+        return ok(message="Email queued for delivery.", outbox_id=outbox_id, status="pending"), 202
 
     @app.post("/api/assessments/<int:assessment_id>/email")
     @login_required("employee")
@@ -656,6 +752,17 @@ def create_app(overrides: dict | None = None) -> Flask:
             fairness=fairness,
             spark=spark,
         )
+
+    @app.get("/api/monitoring/drift")
+    @login_required("employee")
+    def score_drift():
+        baseline = load_baseline_scores(REPORTS_DIR / "test_predictions.csv")
+        with database() as conn:
+            rows = conn.execute(
+                "SELECT risk_score FROM assessments WHERE risk_score IS NOT NULL ORDER BY created_at DESC LIMIT 5000"
+            ).fetchall()
+        live = [float(r["risk_score"]) for r in rows]
+        return ok(drift=evaluate_score_drift(baseline, live))
 
     return app
 

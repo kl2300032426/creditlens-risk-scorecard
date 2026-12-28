@@ -118,6 +118,9 @@ def main(argv=None) -> int:
     seed = sub.add_parser("seed-demo", help="Create demo accounts and sample assessments")
     seed.add_argument("--assessments", type=int, default=60, help="how many sample assessments (default 60)")
 
+    outbox_cmd = sub.add_parser("process-outbox", help="Send pending queued assessment emails")
+    outbox_cmd.add_argument("--limit", type=int, default=25, help="max messages to process (default 25)")
+
     args = parser.parse_args(argv)
     cfg = config()
 
@@ -161,6 +164,12 @@ def main(argv=None) -> int:
         print(f"Demo employee   Employee ID: BANK1001   Password: {DEMO_PASSWORD}")
         print(f"Demo customer   Username: demo.customer   Password: {DEMO_PASSWORD}")
         print(f"Added {made} sample assessments.")
+
+    elif args.command == "process-outbox":
+        from outbox import process_outbox
+
+        stats = process_outbox(cfg, limit=args.limit)
+        print(f"Outbox processed: {stats}")
     return 0
 
 

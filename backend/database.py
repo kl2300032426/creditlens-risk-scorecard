@@ -106,10 +106,30 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     metadata_json TEXT,
     created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS manual_reviews (
+    id              {pk},
+    assessment_id   INTEGER NOT NULL UNIQUE REFERENCES assessments(id),
+    reviewer_id     INTEGER NOT NULL REFERENCES users(id),
+    decision        TEXT NOT NULL CHECK (decision IN ('approve', 'approve_reduced', 'decline')),
+    approved_amount {real},
+    reason          TEXT NOT NULL,
+    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS email_outbox (
+    id              {pk},
+    assessment_id   INTEGER NOT NULL REFERENCES assessments(id),
+    recipient_email TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'failed')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT,
+    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    sent_at         TIMESTAMP
+);
 CREATE INDEX IF NOT EXISTS idx_assessments_created  ON assessments(created_at);
 CREATE INDEX IF NOT EXISTS idx_assessments_customer ON assessments(customer_id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created   ON audit_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_action    ON audit_logs(action);
+CREATE INDEX IF NOT EXISTS idx_email_outbox_status  ON email_outbox(status, id);
 """
 
 # Columns added after the first release, so an older database is upgraded in place.
