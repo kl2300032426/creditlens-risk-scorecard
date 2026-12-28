@@ -25,7 +25,7 @@ More: [landing](docs/screenshots/landing.png) · [employee login](docs/screensho
 * **Employee portal** (dark theme with a sidebar, light theme optional): Dashboard, Credit assessment, Predictions, Explainability, Fairness, Reports (CSV export and print), Settings (profile, theme, change password). Top bar with search and notifications.
 * **Customer portal:** a private self-check that stores nothing.
 
-The requirement-by-requirement checklist against the project abstract is in [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
+The requirement-by-requirement checklist against the project abstract is in [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md). System, component, sequence, and deployment diagrams are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Model results
 
