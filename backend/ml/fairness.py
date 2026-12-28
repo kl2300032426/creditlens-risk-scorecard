@@ -103,6 +103,15 @@ def proxy_test(X: pd.DataFrame, target: pd.Series, label: str) -> dict:
     }
 
 
+def verdict_for_summary(summary: dict, parity_limit: float = PARITY_GAP_LIMIT) -> str:
+    """PASS only when all point-estimate gates AND the parity-gap 95% CI upper bound pass."""
+    gates_ok = all(summary[k] for k in ("passes_four_fifths", "passes_parity_gap", "passes_equalized_odds"))
+    ci = summary.get("parity_gap_95ci")
+    ci_ok = True if not ci else float(ci[1]) <= parity_limit
+    summary["passes_parity_gap_ci"] = ci_ok
+    return "PASS" if (gates_ok and ci_ok) else "REVIEW"
+
+
 def main():
     artifact = joblib.load(MODEL_PATH)
     pipeline = artifact["pipeline"]
@@ -132,14 +141,14 @@ def main():
         print(f"parity gap {summary['demographic_parity_gap']:.3f} "
               f"(95% CI {lo:.3f}-{hi:.3f}) | impact ratio {summary['disparate_impact_ratio']:.3f} | "
               f"equalised-odds gap {summary['equalized_odds_gap']:.3f}")
-        verdict = "PASS" if all(summary[k] for k in
-                                ("passes_four_fifths", "passes_parity_gap", "passes_equalized_odds")) else "REVIEW"
+        verdict = verdict_for_summary(summary)
         print("result:", verdict)
         summary["verdict"] = verdict
 
+        ci_note = "" if summary.get("passes_parity_gap_ci", True) else " — CI upper bound exceeds limit"
         lines += [f"## {label}", "", table.round(3).to_markdown(index=False), "",
                   f"* Demographic-parity gap: **{summary['demographic_parity_gap']:.3f}** "
-                  f"(95 % CI {lo:.3f}–{hi:.3f}, limit {PARITY_GAP_LIMIT})",
+                  f"(95 % CI {lo:.3f}–{hi:.3f}, limit {PARITY_GAP_LIMIT}{ci_note})",
                   f"* Disparate-impact ratio: **{summary['disparate_impact_ratio']:.3f}** (four-fifths rule ≥ {FOUR_FIFTHS})",
                   f"* Equalised-odds gap: **{summary['equalized_odds_gap']:.3f}** (limit {ODDS_GAP_LIMIT})",
                   f"* Result: **{verdict}**", ""]

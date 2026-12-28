@@ -14,20 +14,26 @@ import hmac
 import io
 import json
 import logging
+import re
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from flask import Flask, Response, g, jsonify, request
 from flask_cors import CORS
 from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import Config
 from database import IntegrityError, init_database, iso_utc, open_db
 from mailer import MailNotConfigured, send_assessment_email
+from ml.drift import evaluate_score_drift, load_baseline_scores
+from observability import configure_logging
+from outbox import enqueue_assessment_email
 from schemas import (ValidationError, password_problem, validate_assessment,
                      validate_customer_identity, validate_signup)
 from scoring import ModelNotAvailable, ModelService
 from paths import REPORTS_DIR
-from repository import save_assessment
+from repository import find_assessment_by_idempotency_key, record_audit, save_assessment
 from security import (
     clear_login_failures,
     hash_password,
@@ -58,21 +64,50 @@ def fail(message: str, status: int = 400, **extra):
     return jsonify(success=False, error=message, **extra), status
 
 
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+CSV_EXPORT_LIMIT = 10_000
+
+
+def _validate_runtime_config(cfg) -> None:
+    if not cfg.get("IS_PRODUCTION"):
+        return
+    issues = []
+    if cfg.get("DEBUG"):
+        issues.append("FLASK_DEBUG must be false in production.")
+    if cfg.get("SECRET_KEY_WAS_GENERATED"):
+        issues.append("SECRET_KEY must be explicitly configured in production.")
+    if cfg.get("ALLOW_OPEN_EMPLOYEE_SIGNUP"):
+        issues.append("ALLOW_OPEN_EMPLOYEE_SIGNUP must be false in production.")
+    if cfg.get("CORS_ALLOW_LOCALHOST"):
+        issues.append("CORS_ALLOW_LOCALHOST must be false in production.")
+    if not cfg.get("EMPLOYEE_INVITE_CODE"):
+        issues.append("EMPLOYEE_INVITE_CODE must be configured in production.")
+    if issues:
+        raise RuntimeError("Insecure production configuration: " + " ".join(issues))
+
+
 def create_app(overrides: dict | None = None) -> Flask:
     app = Flask(__name__)
     app.config.from_object(Config)
     app.config.update(overrides or {})
+    if overrides and "APP_ENV" in overrides:
+        app.config["IS_PRODUCTION"] = str(app.config["APP_ENV"]).strip().lower() in {"prod", "production"}
     if overrides and "SECRET_KEY" in overrides:
         app.config["SECRET_KEY_WAS_GENERATED"] = False
+    _validate_runtime_config(app.config)
 
-    logging.basicConfig(
-        level=logging.DEBUG if app.config["DEBUG"] else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    proxy_count = int(app.config.get("TRUST_PROXY_COUNT", 0))
+    if proxy_count > 0:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxy_count, x_proto=proxy_count, x_host=proxy_count)
+
+    configure_logging(app)
     if app.config.get("SECRET_KEY_WAS_GENERATED"):
         log.warning("SECRET_KEY is not set: using a temporary key. Logins reset on restart.")
     if not app.config["EMPLOYEE_INVITE_CODE"]:
-        log.warning("EMPLOYEE_INVITE_CODE is not set: employee sign-up is OPEN to anyone (no code needed).")
+        if app.config.get("ALLOW_OPEN_EMPLOYEE_SIGNUP"):
+            log.warning("ALLOW_OPEN_EMPLOYEE_SIGNUP=true: employee sign-up is OPEN to anyone.")
+        else:
+            log.info("EMPLOYEE_INVITE_CODE is not set: self-service employee sign-up is disabled (fail-closed).")
 
     origins = list(app.config["CORS_ORIGINS"])
     if app.config["CORS_ALLOW_LOCALHOST"]:
@@ -80,16 +115,33 @@ def create_app(overrides: dict | None = None) -> Flask:
     CORS(
         app,
         origins=origins,
-        allow_headers=["Content-Type", "Authorization"],
+        allow_headers=["Content-Type", "Authorization", "X-Request-ID", "Idempotency-Key"],
+        expose_headers=["X-Request-ID", "X-Export-Truncated", "X-Idempotent-Replay"],
         max_age=600,
     )
     init_database(app.config)
-    model: ModelService = ModelService(app.config["MODEL_PATH"])
+    model: ModelService = ModelService(
+        app.config["MODEL_PATH"],
+        expected_sha256=app.config.get("MODEL_SHA256", ""),
+        require_checksum=bool(app.config.get("REQUIRE_MODEL_CHECKSUM", False)),
+    )
     app.extensions["model_service"] = model
     log.info("Loaded model: %s (%s)", model.name, model.version)
 
     def database():
         return open_db(app.config)
+
+    def audit(conn, action: str, *, user_id=None, resource_type=None, resource_id=None, metadata=None):
+        record_audit(
+            conn,
+            action=action,
+            user_id=user_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            request_id=getattr(g, "request_id", None),
+            ip_address=request.remote_addr,
+            metadata=metadata,
+        )
 
     def clean_row(row) -> dict:
         """Plain dict with ISO timestamps, whichever database the row came from."""
@@ -102,12 +154,18 @@ def create_app(overrides: dict | None = None) -> Flask:
     # ------------------------------------------------------------------
     # Cross-cutting behaviour
     # ------------------------------------------------------------------
+    @app.before_request
+    def attach_request_id():
+        incoming = request.headers.get("X-Request-ID", "").strip()
+        g.request_id = incoming if _REQUEST_ID_RE.match(incoming) else uuid.uuid4().hex
+
     @app.after_request
     def security_headers(response):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Request-ID"] = getattr(g, "request_id", "")
         return response
 
     @app.errorhandler(ValidationError)
@@ -132,6 +190,20 @@ def create_app(overrides: dict | None = None) -> Flask:
     # ------------------------------------------------------------------
     # Health and model info
     # ------------------------------------------------------------------
+    @app.get("/api/live")
+    def liveness():
+        return ok(status="alive")
+
+    @app.get("/api/ready")
+    def readiness():
+        try:
+            with database() as conn:
+                conn.execute("SELECT 1").fetchone()
+        except Exception:
+            log.exception("Readiness DB check failed")
+            return fail("Database is not reachable.", 503, status="not_ready", db="down")
+        return ok(status="ready", db="up", model=model.name, model_version=model.version)
+
     @app.get("/api/health")
     def health():
         quality = model.metadata.get("test_metrics", {})
@@ -151,12 +223,12 @@ def create_app(overrides: dict | None = None) -> Flask:
         data = validate_signup(json_body())
 
         if data["role"] == "employee":
-            # An empty EMPLOYEE_INVITE_CODE means employee sign-up is open to anyone (no
-            # code needed) — useful for a demo or a first run. Set it in backend/.env to
-            # require a code again.
             expected = app.config["EMPLOYEE_INVITE_CODE"]
-            if expected and not hmac.compare_digest(data["invite_code"].encode(), expected.encode()):
-                return fail("The employee invite code is not correct.", 403)
+            if expected:
+                if not hmac.compare_digest(data["invite_code"].encode(), expected.encode()):
+                    return fail("The employee invite code is not correct.", 403)
+            elif not app.config.get("ALLOW_OPEN_EMPLOYEE_SIGNUP"):
+                return fail("Employee self-registration is disabled. Contact an administrator.", 403)
 
         try:
             with database() as conn:
@@ -172,12 +244,14 @@ def create_app(overrides: dict | None = None) -> Flask:
                     if taken["email"].lower() == data["email"].lower():
                         return fail("An account with that e-mail already exists.", 409)
                     return fail("That employee ID is already registered.", 409)
-                conn.execute(
+                cur = conn.execute(
                     """INSERT INTO users (name, email, phone, username, password_hash, role, employee_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id""",
                     (data["name"], data["email"], data["phone"], data["username"],
                      hash_password(data["password"]), data["role"], data["employee_id"]),
-                )
+                ).fetchone()
+                audit(conn, "SIGNUP", user_id=cur["id"], resource_type="user", resource_id=cur["id"],
+                      metadata={"role": data["role"]})
         except IntegrityError:
             return fail("That username, email or employee ID is already registered.", 409)
 
@@ -215,12 +289,18 @@ def create_app(overrides: dict | None = None) -> Flask:
 
         if not (row and valid):
             record_login_failure(identity)
+            with database() as conn:
+                audit(conn, "LOGIN_FAILED", resource_type="auth", metadata={"role": role})
             label = "Employee ID" if role == "employee" else "username"
             return fail(f"Invalid {label} or password.", 401)
 
         clear_login_failures(identity)
         user = dict(row)
-        return ok(message="Login successful.", token=issue_token(user["id"], user["role"]),
+        tv = int(user.get("token_version") or 1)
+        with database() as conn:
+            audit(conn, "LOGIN_SUCCESS", user_id=user["id"], resource_type="user", resource_id=user["id"],
+                  metadata={"role": user["role"]})
+        return ok(message="Login successful.", token=issue_token(user["id"], user["role"], tv),
                   user=public_user(user))
 
     @app.post("/api/auth/password")
@@ -236,9 +316,17 @@ def create_app(overrides: dict | None = None) -> Flask:
             return fail(problem)
         if new == current:
             return fail("Choose a password different from the current one.")
+        new_tv = int(g.user.get("token_version") or 1) + 1
         with database() as conn:
-            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new), g.user["id"]))
-        return ok(message="Password updated.")
+            conn.execute(
+                "UPDATE users SET password_hash = ?, token_version = ? WHERE id = ?",
+                (hash_password(new), new_tv, g.user["id"]),
+            )
+            audit(conn, "PASSWORD_CHANGE", user_id=g.user["id"], resource_type="user", resource_id=g.user["id"])
+        return ok(
+            message="Password updated. Other sessions have been signed out.",
+            token=issue_token(g.user["id"], g.user["role"], new_tv),
+        )
 
     @app.get("/api/auth/me")
     @login_required()
@@ -254,12 +342,42 @@ def create_app(overrides: dict | None = None) -> Flask:
         body = json_body()
         name, email = validate_customer_identity(body)
         clean = validate_assessment(body)
-        result = model.assess(clean)
+        idem_key = request.headers.get("Idempotency-Key", "").strip() or None
+        if idem_key is not None and not _REQUEST_ID_RE.match(idem_key):
+            return fail("Idempotency-Key must be 1-64 characters: letters, numbers, dot, dash or underscore.", 400)
 
-        with database() as conn:
-            assessment_id = save_assessment(
-                conn, name=name, email=email, assessed_by=g.user["id"], clean=clean, result=result,
-                model_name=model.name, model_version=model.version)
+        if idem_key:
+            with database() as conn:
+                existing = find_assessment_by_idempotency_key(conn, idem_key)
+            if existing:
+                stored = json.loads(existing["result_json"] or "{}")
+                resp = ok(id=existing["id"], customer={"name": existing["customer_name"], "email": existing["customer_email"]}, **stored)
+                resp.headers["X-Idempotent-Replay"] = "true"
+                return resp, 200
+
+        result = model.assess(clean)
+        try:
+            with database() as conn:
+                assessment_id = save_assessment(
+                    conn, name=name, email=email, assessed_by=g.user["id"], clean=clean, result=result,
+                    model_name=model.name, model_version=model.version, idempotency_key=idem_key)
+                audit(conn, "ASSESSMENT_CREATED", user_id=g.user["id"], resource_type="assessment",
+                      resource_id=assessment_id, metadata={
+                          "risk_band": result["risk_band"],
+                          "recommendation": result["recommendation"]["action"],
+                          "model_version": model.version,
+                      })
+        except IntegrityError:
+            if not idem_key:
+                raise
+            with database() as conn:
+                existing = find_assessment_by_idempotency_key(conn, idem_key)
+            if not existing:
+                raise
+            stored = json.loads(existing["result_json"] or "{}")
+            resp = ok(id=existing["id"], customer={"name": existing["customer_name"], "email": existing["customer_email"]}, **stored)
+            resp.headers["X-Idempotent-Replay"] = "true"
+            return resp, 200
 
         return ok(id=assessment_id, customer={"name": name, "email": email}, **result), 201
 
@@ -280,6 +398,7 @@ def create_app(overrides: dict | None = None) -> Flask:
             return fail("limit and offset must be whole numbers.")
         search = request.args.get("q", "").strip().lower()
         action = request.args.get("recommendation", "").strip()
+        cursor = request.args.get("cursor", "").strip()
         clauses, params = [], []
         if search:
             clauses.append("(LOWER(c.name) LIKE ? OR LOWER(c.email) LIKE ?)")
@@ -287,12 +406,30 @@ def create_app(overrides: dict | None = None) -> Flask:
         if action:
             clauses.append("a.recommendation = ?")
             params.append(action)
+        count_where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        count_params = list(params)
+
+        use_cursor = False
+        if cursor:
+            if "|" not in cursor:
+                return fail("Invalid cursor format. Expected '<created_at>|<id>'.", 400)
+            c_ts, c_id_raw = cursor.rsplit("|", 1)
+            try:
+                c_id = int(c_id_raw)
+            except ValueError:
+                return fail("Invalid cursor id.", 400)
+            clauses.append("(a.created_at < ? OR (a.created_at = ? AND a.id < ?))")
+            params += [c_ts, c_ts, c_id]
+            use_cursor = True
+
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        fetch_limit = limit + 1
+        sql_offset = 0 if use_cursor else offset
 
         with database() as conn:
             total = conn.execute(
-                f"SELECT COUNT(*) AS n FROM assessments a JOIN customers c ON c.id = a.customer_id {where}",
-                params,
+                f"SELECT COUNT(*) AS n FROM assessments a JOIN customers c ON c.id = a.customer_id {count_where}",
+                count_params,
             ).fetchone()["n"]
             rows = conn.execute(
                 f"""SELECT a.id, c.name AS customer_name, c.email AS customer_email,
@@ -306,9 +443,16 @@ def create_app(overrides: dict | None = None) -> Flask:
                     {where}
                     ORDER BY a.created_at DESC, a.id DESC
                     LIMIT ? OFFSET ?""",
-                [*params, limit, offset],
+                [*params, fetch_limit, sql_offset],
             ).fetchall()
-        return ok(assessments=[clean_row(r) for r in rows], total=total, limit=limit, offset=offset)
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        next_cursor = None
+        if has_more and page_rows:
+            last = page_rows[-1]
+            next_cursor = f"{last['created_at']}|{last['id']}"
+        return ok(assessments=[clean_row(r) for r in page_rows], total=total, limit=limit,
+                  offset=sql_offset, next_cursor=next_cursor)
 
     @app.get("/api/assessments/<int:assessment_id>")
     @login_required("employee")
@@ -318,11 +462,81 @@ def create_app(overrides: dict | None = None) -> Flask:
                 """SELECT a.*, c.name AS customer_name, c.email AS customer_email
                    FROM assessments a JOIN customers c ON c.id = a.customer_id
                    WHERE a.id = ?""", (assessment_id,)).fetchone()
+            review = None
+            if row is not None:
+                review = conn.execute(
+                    """SELECT r.id, r.assessment_id, r.reviewer_id, u.name AS reviewer_name,
+                              r.decision, r.approved_amount, r.reason, r.created_at
+                       FROM manual_reviews r JOIN users u ON u.id = r.reviewer_id
+                       WHERE r.assessment_id = ?""",
+                    (assessment_id,),
+                ).fetchone()
+                audit(conn, "ASSESSMENT_VIEWED", user_id=g.user["id"], resource_type="assessment", resource_id=assessment_id)
         if row is None:
             return fail("Assessment not found.", 404)
         record = clean_row(row)
         record["result"] = json.loads(record.pop("result_json") or "null")
+        record["manual_review"] = clean_row(review) if review else None
         return ok(assessment=record)
+
+    @app.post("/api/assessments/<int:assessment_id>/review")
+    @login_required("employee")
+    def submit_manual_review(assessment_id: int):
+        body = json_body()
+        decision = str(body.get("decision", "")).strip().lower()
+        reason = str(body.get("reason", "")).strip()
+        approved_amount = body.get("approved_amount")
+        if decision not in ("approve", "approve_reduced", "decline"):
+            return fail("Decision must be approve, approve_reduced or decline.", 400)
+        if not (10 <= len(reason) <= 1000):
+            return fail("Provide a justification reason between 10 and 1,000 characters.", 400)
+        if decision == "approve_reduced":
+            try:
+                approved_amount = float(approved_amount)
+            except (TypeError, ValueError):
+                return fail("approved_amount is required for approve_reduced.", 400)
+            if approved_amount < 1_000:
+                return fail("approved_amount must be at least 1,000.", 400)
+        else:
+            approved_amount = None
+
+        try:
+            with database() as conn:
+                target = conn.execute(
+                    "SELECT id, assessed_by FROM assessments WHERE id = ?", (assessment_id,)
+                ).fetchone()
+                if not target:
+                    return fail("Assessment not found.", 404)
+                if target["assessed_by"] == g.user["id"]:
+                    return fail("Maker-checker policy: the officer who assessed this application cannot review it.", 403)
+                review_row = conn.execute(
+                    """INSERT INTO manual_reviews (assessment_id, reviewer_id, decision, approved_amount, reason)
+                       VALUES (?, ?, ?, ?, ?)
+                       RETURNING id, assessment_id, reviewer_id, decision, approved_amount, reason, created_at""",
+                    (assessment_id, g.user["id"], decision, approved_amount, reason),
+                ).fetchone()
+                audit(conn, "MANUAL_REVIEW_SUBMITTED", user_id=g.user["id"], resource_type="assessment",
+                      resource_id=assessment_id, metadata={"decision": decision, "approved_amount": approved_amount})
+        except IntegrityError:
+            return fail("A manual review decision has already been recorded for this assessment.", 409)
+        return ok(review=clean_row(review_row)), 201
+
+    @app.post("/api/assessments/<int:assessment_id>/email/queue")
+    @login_required("employee")
+    def queue_assessment_email(assessment_id: int):
+        with database() as conn:
+            row = conn.execute(
+                """SELECT a.id, c.email FROM assessments a
+                   JOIN customers c ON c.id = a.customer_id
+                   WHERE a.id = ?""",
+                (assessment_id,),
+            ).fetchone()
+            if row is None:
+                return fail("Assessment not found.", 404)
+            outbox_id = enqueue_assessment_email(conn, assessment_id, row["email"])
+            audit(conn, "ASSESSMENT_EMAIL_QUEUED", user_id=g.user["id"], resource_type="assessment",
+                  resource_id=assessment_id, metadata={"outbox_id": outbox_id})
+        return ok(message="Email queued for delivery.", outbox_id=outbox_id, status="pending"), 202
 
     @app.post("/api/assessments/<int:assessment_id>/email")
     @login_required("employee")
@@ -346,6 +560,7 @@ def create_app(overrides: dict | None = None) -> Flask:
         with database() as conn:
             conn.execute("UPDATE assessments SET email_sent_at = CURRENT_TIMESTAMP WHERE id = ?",
                          (assessment_id,))
+            audit(conn, "ASSESSMENT_EMAIL_SENT", user_id=g.user["id"], resource_type="assessment", resource_id=assessment_id)
         return ok(message="Assessment sent to the customer.")
 
     # ------------------------------------------------------------------
@@ -442,11 +657,16 @@ def create_app(overrides: dict | None = None) -> Flask:
                           a.model_name, a.model_version
                    FROM assessments a JOIN customers c ON c.id = a.customer_id
                    LEFT JOIN users u ON u.id = a.assessed_by
-                   ORDER BY a.created_at DESC, a.id DESC LIMIT 10000""").fetchall()
+                   ORDER BY a.created_at DESC, a.id DESC LIMIT ?""",
+                (CSV_EXPORT_LIMIT + 1,),
+            ).fetchall()
 
-        def safe(value):  # stop spreadsheet programs from running text that starts with = + - @
+        truncated = len(rows) > CSV_EXPORT_LIMIT
+        rows = rows[:CSV_EXPORT_LIMIT]
+
+        def safe(value):  # stop spreadsheet programs from executing formulas (= + - @ \t \r)
             text = "" if value is None else str(value)
-            return "'" + text if text[:1] in ("=", "+", "-", "@") else text
+            return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
         out = io.StringIO()
         writer = csv.writer(out)
@@ -461,8 +681,46 @@ def create_app(overrides: dict | None = None) -> Flask:
                 "new_loan_amount", "loan_duration_months", "risk_score", "good_credit_probability",
                 "probability_of_default", "risk_band", "recommendation", "decision", "model_name",
                 "model_version"))])
-        return Response(out.getvalue(), mimetype="text/csv",
-                        headers={"Content-Disposition": "attachment; filename=creditlens-assessments.csv"})
+        with database() as conn:
+            audit(conn, "ASSESSMENT_EXPORTED", user_id=g.user["id"], resource_type="assessment",
+                  metadata={"rows": len(rows), "truncated": truncated})
+        headers = {"Content-Disposition": "attachment; filename=creditlens-assessments.csv"}
+        if truncated:
+            headers["X-Export-Truncated"] = "true"
+        return Response(out.getvalue(), mimetype="text/csv", headers=headers)
+
+    # ------------------------------------------------------------------
+    # Audit logs (employees)
+    # ------------------------------------------------------------------
+    @app.get("/api/audit-logs")
+    @login_required("employee")
+    def list_audit_logs():
+        try:
+            limit = min(max(int(request.args.get("limit", 50)), 1), 200)
+            offset = max(int(request.args.get("offset", 0)), 0)
+        except ValueError:
+            return fail("limit and offset must be whole numbers.")
+        action = request.args.get("action", "").strip().upper()
+        where, params = ("WHERE l.action = ?", [action]) if action else ("", [])
+        with database() as conn:
+            total = conn.execute(f"SELECT COUNT(*) AS n FROM audit_logs l {where}", params).fetchone()["n"]
+            rows = conn.execute(
+                f"""SELECT l.id, l.user_id, u.username, l.action, l.resource_type, l.resource_id,
+                           l.request_id, l.ip_address, l.metadata_json, l.created_at
+                    FROM audit_logs l
+                    LEFT JOIN users u ON u.id = l.user_id
+                    {where}
+                    ORDER BY l.created_at DESC, l.id DESC
+                    LIMIT ? OFFSET ?""",
+                [*params, limit, offset],
+            ).fetchall()
+        items = []
+        for r in rows:
+            item = clean_row(r)
+            raw_meta = item.pop("metadata_json", None)
+            item["metadata"] = json.loads(raw_meta) if raw_meta else None
+            items.append(item)
+        return ok(logs=items, total=total, limit=limit, offset=offset)
 
     @app.get("/api/report")
     @login_required("employee")
@@ -494,6 +752,17 @@ def create_app(overrides: dict | None = None) -> Flask:
             fairness=fairness,
             spark=spark,
         )
+
+    @app.get("/api/monitoring/drift")
+    @login_required("employee")
+    def score_drift():
+        baseline = load_baseline_scores(REPORTS_DIR / "test_predictions.csv")
+        with database() as conn:
+            rows = conn.execute(
+                "SELECT risk_score FROM assessments WHERE risk_score IS NOT NULL ORDER BY created_at DESC LIMIT 5000"
+            ).fetchall()
+        live = [float(r["risk_score"]) for r in rows]
+        return ok(drift=evaluate_score_drift(baseline, live))
 
     return app
 

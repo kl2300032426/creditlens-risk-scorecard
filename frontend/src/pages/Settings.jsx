@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { apiJson, clearSession, getUser } from "../api";
+import { apiJson, clearSession, getUser, saveSession } from "../api";
 import AppShell from "../components/AppShell";
 import Icon from "../components/Icon";
 import { Alert, PageHead, Spinner } from "../components/ui";
@@ -25,6 +25,9 @@ function Settings() {
       const data = await apiJson("/api/auth/password", {
         method: "POST", body: JSON.stringify({ current_password: form.current_password, new_password: form.new_password }),
       });
+      if (data.token) {
+        saveSession({ token: data.token, user });
+      }
       setForm({ current_password: "", new_password: "", confirm: "" });
       setState({ busy: false, ok: data.message, error: "" });
     } catch (err) {
