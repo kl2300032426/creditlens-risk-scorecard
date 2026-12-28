@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from explanations import build_advice, build_explanations
 from ml.explain import Explainer
 from ml.features import MODEL_INPUT_COLUMNS
 from ml.scorecard import DEFAULT_THRESHOLD, recommend, risk_band, scorecard_info, to_score
+from security import file_sha256
 
 log = logging.getLogger("creditguard")
 
@@ -32,11 +34,26 @@ class ModelNotAvailable(RuntimeError):
 
 
 class ModelService:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, expected_sha256: str = "", require_checksum: bool = False):
         path = Path(path)
         if not path.exists():
             raise ModelNotAvailable(
                 f"Model file not found at {path}. Train it first:  python -m ml.train"
+            )
+        expected = (expected_sha256 or "").strip().lower()
+        sidecar = Path(f"{path}.sha256")
+        if not expected and sidecar.exists():
+            expected = sidecar.read_text(encoding="utf-8").strip().split()[0].lower()
+        if expected:
+            actual = file_sha256(path)
+            if not hmac.compare_digest(actual, expected):
+                raise ModelNotAvailable(
+                    f"Model integrity check failed for {path} "
+                    f"(expected SHA-256 {expected[:12]}..., got {actual[:12]}...)."
+                )
+        elif require_checksum:
+            raise ModelNotAvailable(
+                f"Model checksum is required in production (set MODEL_SHA256 or provide {sidecar.name})."
             )
         try:
             artifact = joblib.load(path)

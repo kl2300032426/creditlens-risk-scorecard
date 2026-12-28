@@ -77,12 +77,29 @@ MODEL_NUMERIC = RAW_NUMERIC + ENGINEERED
 _RATIO_CAP = 20.0
 
 
-def add_engineered_features(X: pd.DataFrame) -> pd.DataFrame:
+def compute_emi_series(amount: pd.Series, months: pd.Series, annual_rate: float = 0.0) -> pd.Series:
+    """Vectorized reducing-balance EMI (matches ml.scorecard.emi_for).
+
+    NOTE: Default ``annual_rate=0.0`` preserves parity with the currently shipped
+    model artifact (v2026.09.21-f67b27) and Spark feature parity check. When
+    retraining the next model version, switch both ml/features.py and
+    ml/spark_pipeline.py together to ASSUMED_ANNUAL_RATE (0.11).
+    """
+    m = months.clip(lower=1).astype(float)
+    amt = amount.astype(float)
+    r = annual_rate / 12.0
+    if r == 0.0:
+        return amt / m
+    factor = (1.0 + r) ** m
+    return amt * r * factor / (factor - 1.0)
+
+
+def add_engineered_features(X: pd.DataFrame, annual_rate: float = 0.0) -> pd.DataFrame:
     """Add affordability and behaviour ratios. Pure function, safe to pickle."""
     d = X.copy()
     income = d["monthly_income"].clip(lower=1.0)
 
-    new_emi = d["new_loan_amount"] / d["loan_duration_months"].clip(lower=1)
+    new_emi = compute_emi_series(d["new_loan_amount"], d["loan_duration_months"], annual_rate=annual_rate)
 
     d["log_income"] = np.log1p(d["monthly_income"].clip(lower=0))
     d["loan_to_income"] = (d["new_loan_amount"] / (income * 12)).clip(upper=_RATIO_CAP)

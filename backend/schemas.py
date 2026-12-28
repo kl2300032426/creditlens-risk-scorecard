@@ -129,8 +129,9 @@ def validate_assessment(data: dict, require_sex: bool = False) -> dict:
 
     # Cross-field checks for things that are impossible, not merely unusual.
     if not problems:
-        if clean["employment_years"] > clean["age"]:
-            problems.append("Employment years cannot be greater than age.")
+        max_emp_years = max(0, clean["age"] - 14)
+        if clean["employment_years"] > max_emp_years:
+            problems.append(f"Employment years cannot exceed {max_emp_years} for age {clean['age']}.")
         if clean["late_payments"] + clean["on_time_payments"] > 0 and clean["past_loans"] == 0:
             problems.append("Payment history is present but past loans is 0.")
 

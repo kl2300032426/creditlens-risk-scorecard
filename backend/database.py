@@ -7,7 +7,9 @@ All SQL in the app is written once with ``?`` placeholders and translated here.
 
 from __future__ import annotations
 
+import atexit
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -21,6 +23,14 @@ except ImportError:  # pragma: no cover
     psycopg = None
     _PG_INTEGRITY = ()
 
+try:  # Optional connection pooling for PostgreSQL under concurrency
+    from psycopg_pool import ConnectionPool
+except ImportError:  # pragma: no cover
+    ConnectionPool = None
+
+_pg_pools: dict[tuple[str, int, int], object] = {}
+_pg_pools_lock = threading.Lock()
+
 IntegrityError = (sqlite3.IntegrityError, *_PG_INTEGRITY)
 
 SCHEMA = """
@@ -33,6 +43,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     role          TEXT NOT NULL CHECK (role IN ('customer', 'employee')),
     employee_id   TEXT UNIQUE,
+    token_version INTEGER NOT NULL DEFAULT 1,
     created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS customers (
@@ -98,10 +109,34 @@ NEW_ASSESSMENT_COLUMNS = {
     "result_json": "TEXT",
     "email_sent_at": "TIMESTAMP",
 }
+NEW_USER_COLUMNS = {
+    "token_version": "INTEGER NOT NULL DEFAULT 1",
+}
 
 
 def uses_postgres(cfg) -> bool:
     return str(cfg.get("DATABASE_URL", "")).startswith(("postgres://", "postgresql://"))
+
+
+def _get_pg_pool(cfg):
+    if ConnectionPool is None:
+        return None
+    dsn = cfg["DATABASE_URL"]
+    min_size = max(int(cfg.get("DB_POOL_MIN", 1)), 1)
+    max_size = max(int(cfg.get("DB_POOL_MAX", 10)), min_size)
+    key = (dsn, min_size, max_size)
+    with _pg_pools_lock:
+        pool = _pg_pools.get(key)
+        if pool is None:
+            pool = ConnectionPool(
+                conninfo=dsn,
+                min_size=min_size,
+                max_size=max_size,
+                kwargs={"row_factory": dict_row},
+            )
+            _pg_pools[key] = pool
+            atexit.register(pool.close)
+        return pool
 
 
 class Conn:
@@ -133,7 +168,21 @@ def _connect(cfg) -> Conn:
 
 @contextmanager
 def open_db(cfg):
-    """Commit on success, roll back on error, always close."""
+    """Commit on success, roll back on error, always return/close connection."""
+    if uses_postgres(cfg):
+        if psycopg is None:
+            raise RuntimeError("DATABASE_URL is set but psycopg is not installed: pip install 'psycopg[binary]'")
+        pool = _get_pg_pool(cfg)
+        if pool is not None:
+            with pool.connection() as raw:
+                raw.execute("SET TIME ZONE 'UTC'")
+                try:
+                    yield Conn(raw, True)
+                    raw.commit()
+                except Exception:
+                    raw.rollback()
+                    raise
+            return
     conn = _connect(cfg)
     try:
         yield conn
@@ -158,9 +207,15 @@ def init_database(cfg) -> None:
             if statement.strip():
                 conn.execute(statement)
         if pg:
+            for column, kind in NEW_USER_COLUMNS.items():
+                conn.execute(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {column} {kind}")
             for column, kind in NEW_ASSESSMENT_COLUMNS.items():
                 conn.execute(f"ALTER TABLE assessments ADD COLUMN IF NOT EXISTS {column} {kind}")
         else:
+            existing_users = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            for column, kind in NEW_USER_COLUMNS.items():
+                if column not in existing_users:
+                    conn.execute(f"ALTER TABLE users ADD COLUMN {column} {kind}")
             existing = {r["name"] for r in conn.execute("PRAGMA table_info(assessments)").fetchall()}
             for column, kind in NEW_ASSESSMENT_COLUMNS.items():
                 if column not in existing:

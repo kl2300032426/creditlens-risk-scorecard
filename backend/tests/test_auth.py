@@ -31,14 +31,19 @@ def test_employee_signup_needs_the_configured_invite_code_when_one_is_set(client
     assert r.status_code == 201
 
 
-def test_employee_signup_is_open_with_no_code_needed_when_none_is_configured(app):
+def test_employee_signup_fails_closed_when_no_code_is_configured(app):
     app.config["EMPLOYEE_INVITE_CODE"] = ""
+    app.config["ALLOW_OPEN_EMPLOYEE_SIGNUP"] = False
     client = app.test_client()
-    # blank invite code
+    r = register(client, role="employee", username="emp_closed", employee_id="EMP2", invite_code="")
+    assert r.status_code == 403
+
+
+def test_employee_signup_allows_open_mode_only_when_explicitly_enabled(app):
+    app.config["EMPLOYEE_INVITE_CODE"] = ""
+    app.config["ALLOW_OPEN_EMPLOYEE_SIGNUP"] = True
+    client = app.test_client()
     r = register(client, role="employee", username="emp_b", employee_id="EMP2", invite_code="")
-    assert r.status_code == 201
-    # any text as the invite code also works, since none is required
-    r = register(client, role="employee", username="emp_c", employee_id="EMP3", invite_code="whatever")
     assert r.status_code == 201
 
 

@@ -14,11 +14,14 @@ import hmac
 import io
 import json
 import logging
+import re
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from flask import Flask, Response, g, jsonify, request
 from flask_cors import CORS
 from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from config import Config
 from database import IntegrityError, init_database, iso_utc, open_db
@@ -58,12 +61,41 @@ def fail(message: str, status: int = 400, **extra):
     return jsonify(success=False, error=message, **extra), status
 
 
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+CSV_EXPORT_LIMIT = 10_000
+
+
+def _validate_runtime_config(cfg) -> None:
+    if not cfg.get("IS_PRODUCTION"):
+        return
+    issues = []
+    if cfg.get("DEBUG"):
+        issues.append("FLASK_DEBUG must be false in production.")
+    if cfg.get("SECRET_KEY_WAS_GENERATED"):
+        issues.append("SECRET_KEY must be explicitly configured in production.")
+    if cfg.get("ALLOW_OPEN_EMPLOYEE_SIGNUP"):
+        issues.append("ALLOW_OPEN_EMPLOYEE_SIGNUP must be false in production.")
+    if cfg.get("CORS_ALLOW_LOCALHOST"):
+        issues.append("CORS_ALLOW_LOCALHOST must be false in production.")
+    if not cfg.get("EMPLOYEE_INVITE_CODE"):
+        issues.append("EMPLOYEE_INVITE_CODE must be configured in production.")
+    if issues:
+        raise RuntimeError("Insecure production configuration: " + " ".join(issues))
+
+
 def create_app(overrides: dict | None = None) -> Flask:
     app = Flask(__name__)
     app.config.from_object(Config)
     app.config.update(overrides or {})
+    if overrides and "APP_ENV" in overrides:
+        app.config["IS_PRODUCTION"] = str(app.config["APP_ENV"]).strip().lower() in {"prod", "production"}
     if overrides and "SECRET_KEY" in overrides:
         app.config["SECRET_KEY_WAS_GENERATED"] = False
+    _validate_runtime_config(app.config)
+
+    proxy_count = int(app.config.get("TRUST_PROXY_COUNT", 0))
+    if proxy_count > 0:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxy_count, x_proto=proxy_count, x_host=proxy_count)
 
     logging.basicConfig(
         level=logging.DEBUG if app.config["DEBUG"] else logging.INFO,
@@ -72,7 +104,10 @@ def create_app(overrides: dict | None = None) -> Flask:
     if app.config.get("SECRET_KEY_WAS_GENERATED"):
         log.warning("SECRET_KEY is not set: using a temporary key. Logins reset on restart.")
     if not app.config["EMPLOYEE_INVITE_CODE"]:
-        log.warning("EMPLOYEE_INVITE_CODE is not set: employee sign-up is OPEN to anyone (no code needed).")
+        if app.config.get("ALLOW_OPEN_EMPLOYEE_SIGNUP"):
+            log.warning("ALLOW_OPEN_EMPLOYEE_SIGNUP=true: employee sign-up is OPEN to anyone.")
+        else:
+            log.info("EMPLOYEE_INVITE_CODE is not set: self-service employee sign-up is disabled (fail-closed).")
 
     origins = list(app.config["CORS_ORIGINS"])
     if app.config["CORS_ALLOW_LOCALHOST"]:
@@ -80,11 +115,16 @@ def create_app(overrides: dict | None = None) -> Flask:
     CORS(
         app,
         origins=origins,
-        allow_headers=["Content-Type", "Authorization"],
+        allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
+        expose_headers=["X-Request-ID", "X-Export-Truncated"],
         max_age=600,
     )
     init_database(app.config)
-    model: ModelService = ModelService(app.config["MODEL_PATH"])
+    model: ModelService = ModelService(
+        app.config["MODEL_PATH"],
+        expected_sha256=app.config.get("MODEL_SHA256", ""),
+        require_checksum=bool(app.config.get("REQUIRE_MODEL_CHECKSUM", False)),
+    )
     app.extensions["model_service"] = model
     log.info("Loaded model: %s (%s)", model.name, model.version)
 
@@ -102,12 +142,18 @@ def create_app(overrides: dict | None = None) -> Flask:
     # ------------------------------------------------------------------
     # Cross-cutting behaviour
     # ------------------------------------------------------------------
+    @app.before_request
+    def attach_request_id():
+        incoming = request.headers.get("X-Request-ID", "").strip()
+        g.request_id = incoming if _REQUEST_ID_RE.match(incoming) else uuid.uuid4().hex
+
     @app.after_request
     def security_headers(response):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Request-ID"] = getattr(g, "request_id", "")
         return response
 
     @app.errorhandler(ValidationError)
@@ -151,12 +197,12 @@ def create_app(overrides: dict | None = None) -> Flask:
         data = validate_signup(json_body())
 
         if data["role"] == "employee":
-            # An empty EMPLOYEE_INVITE_CODE means employee sign-up is open to anyone (no
-            # code needed) — useful for a demo or a first run. Set it in backend/.env to
-            # require a code again.
             expected = app.config["EMPLOYEE_INVITE_CODE"]
-            if expected and not hmac.compare_digest(data["invite_code"].encode(), expected.encode()):
-                return fail("The employee invite code is not correct.", 403)
+            if expected:
+                if not hmac.compare_digest(data["invite_code"].encode(), expected.encode()):
+                    return fail("The employee invite code is not correct.", 403)
+            elif not app.config.get("ALLOW_OPEN_EMPLOYEE_SIGNUP"):
+                return fail("Employee self-registration is disabled. Contact an administrator.", 403)
 
         try:
             with database() as conn:
@@ -220,7 +266,8 @@ def create_app(overrides: dict | None = None) -> Flask:
 
         clear_login_failures(identity)
         user = dict(row)
-        return ok(message="Login successful.", token=issue_token(user["id"], user["role"]),
+        tv = int(user.get("token_version") or 1)
+        return ok(message="Login successful.", token=issue_token(user["id"], user["role"], tv),
                   user=public_user(user))
 
     @app.post("/api/auth/password")
@@ -236,9 +283,16 @@ def create_app(overrides: dict | None = None) -> Flask:
             return fail(problem)
         if new == current:
             return fail("Choose a password different from the current one.")
+        new_tv = int(g.user.get("token_version") or 1) + 1
         with database() as conn:
-            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new), g.user["id"]))
-        return ok(message="Password updated.")
+            conn.execute(
+                "UPDATE users SET password_hash = ?, token_version = ? WHERE id = ?",
+                (hash_password(new), new_tv, g.user["id"]),
+            )
+        return ok(
+            message="Password updated. Other sessions have been signed out.",
+            token=issue_token(g.user["id"], g.user["role"], new_tv),
+        )
 
     @app.get("/api/auth/me")
     @login_required()
@@ -442,11 +496,16 @@ def create_app(overrides: dict | None = None) -> Flask:
                           a.model_name, a.model_version
                    FROM assessments a JOIN customers c ON c.id = a.customer_id
                    LEFT JOIN users u ON u.id = a.assessed_by
-                   ORDER BY a.created_at DESC, a.id DESC LIMIT 10000""").fetchall()
+                   ORDER BY a.created_at DESC, a.id DESC LIMIT ?""",
+                (CSV_EXPORT_LIMIT + 1,),
+            ).fetchall()
 
-        def safe(value):  # stop spreadsheet programs from running text that starts with = + - @
+        truncated = len(rows) > CSV_EXPORT_LIMIT
+        rows = rows[:CSV_EXPORT_LIMIT]
+
+        def safe(value):  # stop spreadsheet programs from executing formulas (= + - @ \t \r)
             text = "" if value is None else str(value)
-            return "'" + text if text[:1] in ("=", "+", "-", "@") else text
+            return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
         out = io.StringIO()
         writer = csv.writer(out)
@@ -461,8 +520,10 @@ def create_app(overrides: dict | None = None) -> Flask:
                 "new_loan_amount", "loan_duration_months", "risk_score", "good_credit_probability",
                 "probability_of_default", "risk_band", "recommendation", "decision", "model_name",
                 "model_version"))])
-        return Response(out.getvalue(), mimetype="text/csv",
-                        headers={"Content-Disposition": "attachment; filename=creditlens-assessments.csv"})
+        headers = {"Content-Disposition": "attachment; filename=creditlens-assessments.csv"}
+        if truncated:
+            headers["X-Export-Truncated"] = "true"
+        return Response(out.getvalue(), mimetype="text/csv", headers=headers)
 
     @app.get("/api/report")
     @login_required("employee")
