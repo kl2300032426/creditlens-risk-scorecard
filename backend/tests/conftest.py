@@ -36,7 +36,7 @@ def _reset_postgres():
     import psycopg
 
     with psycopg.connect(TEST_PG, autocommit=True) as conn:
-        conn.execute("DROP TABLE IF EXISTS assessments, customers, users CASCADE")
+        conn.execute("DROP TABLE IF EXISTS audit_logs, assessments, customers, users CASCADE")
 
 
 @pytest.fixture()

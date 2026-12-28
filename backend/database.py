@@ -91,11 +91,25 @@ CREATE TABLE IF NOT EXISTS assessments (
     model_name              TEXT,
     model_version           TEXT,
     result_json             TEXT,
+    idempotency_key         TEXT,
     email_sent_at           TIMESTAMP,
     created_at              TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id            {pk},
+    user_id       INTEGER REFERENCES users(id),
+    action        TEXT NOT NULL,
+    resource_type TEXT,
+    resource_id   INTEGER,
+    request_id    TEXT,
+    ip_address    TEXT,
+    metadata_json TEXT,
+    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 CREATE INDEX IF NOT EXISTS idx_assessments_created  ON assessments(created_at);
 CREATE INDEX IF NOT EXISTS idx_assessments_customer ON assessments(customer_id);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created   ON audit_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action    ON audit_logs(action);
 """
 
 # Columns added after the first release, so an older database is upgraded in place.
@@ -107,6 +121,7 @@ NEW_ASSESSMENT_COLUMNS = {
     "model_name": "TEXT",
     "model_version": "TEXT",
     "result_json": "TEXT",
+    "idempotency_key": "TEXT",
     "email_sent_at": "TIMESTAMP",
 }
 NEW_USER_COLUMNS = {
@@ -220,6 +235,10 @@ def init_database(cfg) -> None:
             for column, kind in NEW_ASSESSMENT_COLUMNS.items():
                 if column not in existing:
                     conn.execute(f"ALTER TABLE assessments ADD COLUMN {column} {kind.replace('DOUBLE PRECISION', 'REAL')}")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_assessments_idempotency "
+            "ON assessments(idempotency_key) WHERE idempotency_key IS NOT NULL"
+        )
 
 
 def iso_utc(value):

@@ -26,11 +26,12 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from config import Config
 from database import IntegrityError, init_database, iso_utc, open_db
 from mailer import MailNotConfigured, send_assessment_email
+from observability import configure_logging
 from schemas import (ValidationError, password_problem, validate_assessment,
                      validate_customer_identity, validate_signup)
 from scoring import ModelNotAvailable, ModelService
 from paths import REPORTS_DIR
-from repository import save_assessment
+from repository import find_assessment_by_idempotency_key, record_audit, save_assessment
 from security import (
     clear_login_failures,
     hash_password,
@@ -97,10 +98,7 @@ def create_app(overrides: dict | None = None) -> Flask:
     if proxy_count > 0:
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxy_count, x_proto=proxy_count, x_host=proxy_count)
 
-    logging.basicConfig(
-        level=logging.DEBUG if app.config["DEBUG"] else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    configure_logging(app)
     if app.config.get("SECRET_KEY_WAS_GENERATED"):
         log.warning("SECRET_KEY is not set: using a temporary key. Logins reset on restart.")
     if not app.config["EMPLOYEE_INVITE_CODE"]:
@@ -115,8 +113,8 @@ def create_app(overrides: dict | None = None) -> Flask:
     CORS(
         app,
         origins=origins,
-        allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
-        expose_headers=["X-Request-ID", "X-Export-Truncated"],
+        allow_headers=["Content-Type", "Authorization", "X-Request-ID", "Idempotency-Key"],
+        expose_headers=["X-Request-ID", "X-Export-Truncated", "X-Idempotent-Replay"],
         max_age=600,
     )
     init_database(app.config)
@@ -130,6 +128,18 @@ def create_app(overrides: dict | None = None) -> Flask:
 
     def database():
         return open_db(app.config)
+
+    def audit(conn, action: str, *, user_id=None, resource_type=None, resource_id=None, metadata=None):
+        record_audit(
+            conn,
+            action=action,
+            user_id=user_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            request_id=getattr(g, "request_id", None),
+            ip_address=request.remote_addr,
+            metadata=metadata,
+        )
 
     def clean_row(row) -> dict:
         """Plain dict with ISO timestamps, whichever database the row came from."""
@@ -178,6 +188,20 @@ def create_app(overrides: dict | None = None) -> Flask:
     # ------------------------------------------------------------------
     # Health and model info
     # ------------------------------------------------------------------
+    @app.get("/api/live")
+    def liveness():
+        return ok(status="alive")
+
+    @app.get("/api/ready")
+    def readiness():
+        try:
+            with database() as conn:
+                conn.execute("SELECT 1").fetchone()
+        except Exception:
+            log.exception("Readiness DB check failed")
+            return fail("Database is not reachable.", 503, status="not_ready", db="down")
+        return ok(status="ready", db="up", model=model.name, model_version=model.version)
+
     @app.get("/api/health")
     def health():
         quality = model.metadata.get("test_metrics", {})
@@ -218,12 +242,14 @@ def create_app(overrides: dict | None = None) -> Flask:
                     if taken["email"].lower() == data["email"].lower():
                         return fail("An account with that e-mail already exists.", 409)
                     return fail("That employee ID is already registered.", 409)
-                conn.execute(
+                cur = conn.execute(
                     """INSERT INTO users (name, email, phone, username, password_hash, role, employee_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id""",
                     (data["name"], data["email"], data["phone"], data["username"],
                      hash_password(data["password"]), data["role"], data["employee_id"]),
-                )
+                ).fetchone()
+                audit(conn, "SIGNUP", user_id=cur["id"], resource_type="user", resource_id=cur["id"],
+                      metadata={"role": data["role"]})
         except IntegrityError:
             return fail("That username, email or employee ID is already registered.", 409)
 
@@ -261,12 +287,17 @@ def create_app(overrides: dict | None = None) -> Flask:
 
         if not (row and valid):
             record_login_failure(identity)
+            with database() as conn:
+                audit(conn, "LOGIN_FAILED", resource_type="auth", metadata={"role": role})
             label = "Employee ID" if role == "employee" else "username"
             return fail(f"Invalid {label} or password.", 401)
 
         clear_login_failures(identity)
         user = dict(row)
         tv = int(user.get("token_version") or 1)
+        with database() as conn:
+            audit(conn, "LOGIN_SUCCESS", user_id=user["id"], resource_type="user", resource_id=user["id"],
+                  metadata={"role": user["role"]})
         return ok(message="Login successful.", token=issue_token(user["id"], user["role"], tv),
                   user=public_user(user))
 
@@ -289,6 +320,7 @@ def create_app(overrides: dict | None = None) -> Flask:
                 "UPDATE users SET password_hash = ?, token_version = ? WHERE id = ?",
                 (hash_password(new), new_tv, g.user["id"]),
             )
+            audit(conn, "PASSWORD_CHANGE", user_id=g.user["id"], resource_type="user", resource_id=g.user["id"])
         return ok(
             message="Password updated. Other sessions have been signed out.",
             token=issue_token(g.user["id"], g.user["role"], new_tv),
@@ -308,12 +340,42 @@ def create_app(overrides: dict | None = None) -> Flask:
         body = json_body()
         name, email = validate_customer_identity(body)
         clean = validate_assessment(body)
-        result = model.assess(clean)
+        idem_key = request.headers.get("Idempotency-Key", "").strip() or None
+        if idem_key is not None and not _REQUEST_ID_RE.match(idem_key):
+            return fail("Idempotency-Key must be 1-64 characters: letters, numbers, dot, dash or underscore.", 400)
 
-        with database() as conn:
-            assessment_id = save_assessment(
-                conn, name=name, email=email, assessed_by=g.user["id"], clean=clean, result=result,
-                model_name=model.name, model_version=model.version)
+        if idem_key:
+            with database() as conn:
+                existing = find_assessment_by_idempotency_key(conn, idem_key)
+            if existing:
+                stored = json.loads(existing["result_json"] or "{}")
+                resp = ok(id=existing["id"], customer={"name": existing["customer_name"], "email": existing["customer_email"]}, **stored)
+                resp.headers["X-Idempotent-Replay"] = "true"
+                return resp, 200
+
+        result = model.assess(clean)
+        try:
+            with database() as conn:
+                assessment_id = save_assessment(
+                    conn, name=name, email=email, assessed_by=g.user["id"], clean=clean, result=result,
+                    model_name=model.name, model_version=model.version, idempotency_key=idem_key)
+                audit(conn, "ASSESSMENT_CREATED", user_id=g.user["id"], resource_type="assessment",
+                      resource_id=assessment_id, metadata={
+                          "risk_band": result["risk_band"],
+                          "recommendation": result["recommendation"]["action"],
+                          "model_version": model.version,
+                      })
+        except IntegrityError:
+            if not idem_key:
+                raise
+            with database() as conn:
+                existing = find_assessment_by_idempotency_key(conn, idem_key)
+            if not existing:
+                raise
+            stored = json.loads(existing["result_json"] or "{}")
+            resp = ok(id=existing["id"], customer={"name": existing["customer_name"], "email": existing["customer_email"]}, **stored)
+            resp.headers["X-Idempotent-Replay"] = "true"
+            return resp, 200
 
         return ok(id=assessment_id, customer={"name": name, "email": email}, **result), 201
 
@@ -372,6 +434,8 @@ def create_app(overrides: dict | None = None) -> Flask:
                 """SELECT a.*, c.name AS customer_name, c.email AS customer_email
                    FROM assessments a JOIN customers c ON c.id = a.customer_id
                    WHERE a.id = ?""", (assessment_id,)).fetchone()
+            if row is not None:
+                audit(conn, "ASSESSMENT_VIEWED", user_id=g.user["id"], resource_type="assessment", resource_id=assessment_id)
         if row is None:
             return fail("Assessment not found.", 404)
         record = clean_row(row)
@@ -400,6 +464,7 @@ def create_app(overrides: dict | None = None) -> Flask:
         with database() as conn:
             conn.execute("UPDATE assessments SET email_sent_at = CURRENT_TIMESTAMP WHERE id = ?",
                          (assessment_id,))
+            audit(conn, "ASSESSMENT_EMAIL_SENT", user_id=g.user["id"], resource_type="assessment", resource_id=assessment_id)
         return ok(message="Assessment sent to the customer.")
 
     # ------------------------------------------------------------------
@@ -520,10 +585,46 @@ def create_app(overrides: dict | None = None) -> Flask:
                 "new_loan_amount", "loan_duration_months", "risk_score", "good_credit_probability",
                 "probability_of_default", "risk_band", "recommendation", "decision", "model_name",
                 "model_version"))])
+        with database() as conn:
+            audit(conn, "ASSESSMENT_EXPORTED", user_id=g.user["id"], resource_type="assessment",
+                  metadata={"rows": len(rows), "truncated": truncated})
         headers = {"Content-Disposition": "attachment; filename=creditlens-assessments.csv"}
         if truncated:
             headers["X-Export-Truncated"] = "true"
         return Response(out.getvalue(), mimetype="text/csv", headers=headers)
+
+    # ------------------------------------------------------------------
+    # Audit logs (employees)
+    # ------------------------------------------------------------------
+    @app.get("/api/audit-logs")
+    @login_required("employee")
+    def list_audit_logs():
+        try:
+            limit = min(max(int(request.args.get("limit", 50)), 1), 200)
+            offset = max(int(request.args.get("offset", 0)), 0)
+        except ValueError:
+            return fail("limit and offset must be whole numbers.")
+        action = request.args.get("action", "").strip().upper()
+        where, params = ("WHERE l.action = ?", [action]) if action else ("", [])
+        with database() as conn:
+            total = conn.execute(f"SELECT COUNT(*) AS n FROM audit_logs l {where}", params).fetchone()["n"]
+            rows = conn.execute(
+                f"""SELECT l.id, l.user_id, u.username, l.action, l.resource_type, l.resource_id,
+                           l.request_id, l.ip_address, l.metadata_json, l.created_at
+                    FROM audit_logs l
+                    LEFT JOIN users u ON u.id = l.user_id
+                    {where}
+                    ORDER BY l.created_at DESC, l.id DESC
+                    LIMIT ? OFFSET ?""",
+                [*params, limit, offset],
+            ).fetchall()
+        items = []
+        for r in rows:
+            item = clean_row(r)
+            raw_meta = item.pop("metadata_json", None)
+            item["metadata"] = json.loads(raw_meta) if raw_meta else None
+            items.append(item)
+        return ok(logs=items, total=total, limit=limit, offset=offset)
 
     @app.get("/api/report")
     @login_required("employee")

@@ -39,6 +39,7 @@ class Config:
     APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
     IS_PRODUCTION = APP_ENV in {"prod", "production"}
     DEBUG = _bool("FLASK_DEBUG", False)
+    LOG_FORMAT = os.getenv("LOG_FORMAT", "json" if IS_PRODUCTION else "text").strip().lower()
     HOST = os.getenv("HOST", "127.0.0.1")
     PORT = int(os.getenv("PORT", "5000"))
 
